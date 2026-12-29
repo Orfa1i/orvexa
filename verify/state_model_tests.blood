@@ -1,0 +1,43 @@
+namespace orvexa.tests.verify
+
+// Gate tests for the exhaustive `pkg/verify` model of the assessment state machine.
+//
+// 1. The real model must be `Proved` over the full reachable space (not Bounded/Sampled).
+// 2. A planted mutant that allows Release straight from InReview must be caught by the
+//    mutation gate, proving the check can actually fail.
+
+test "airlock: exhaustive model proves no Released without a clinician signature" {
+    let model = orvexa.verify.AssessmentModel { bug: false }
+    let sp = verify.spec<orvexa.verify.AssessmentModel, orvexa.domain.AssessmentState, orvexa.domain.AssessmentAction>(model)
+    let space = sp.explore(.{ name: "orvexa_assessment_airlock", deadlock: false })
+    // Reachable space must be substantive (all phases incl. Signed and Released are reachable),
+    // so the proof is not vacuous.
+    assert space.states_len() > 100
+    assert space.is_exhausted()
+}
+
+test "mutation gate: planted release-without-signature defect is caught" {
+    let mutant = orvexa.verify.AssessmentModel { bug: true }
+    let proof = verify.spec<orvexa.verify.AssessmentModel, orvexa.domain.AssessmentState, orvexa.domain.AssessmentAction>(mutant)
+        .try_explore(.{ name: "orvexa_assessment_airlock_mutant", deadlock: false })
+        .verdict
+    verify.assert_all_break([
+        verify.breaks(
+            "release_without_signature",
+            proof,
+            op: .Some("released_has_valid_clinician_signature"),
+            kind: .Some(verify.FailureKind.Custom("released_without_signature")),
+        ),
+    ])
+}
+
+test "model self-check: mutant proof is Violated, real proof is Proved" {
+    let real = verify.spec<orvexa.verify.AssessmentModel, orvexa.domain.AssessmentState, orvexa.domain.AssessmentAction>(orvexa.verify.AssessmentModel { bug: false })
+        .try_explore(.{ name: "orvexa_assessment_airlock_real_check", deadlock: false })
+        .verdict
+    verify.Proof.assert_proved(real)
+    let mutant = verify.spec<orvexa.verify.AssessmentModel, orvexa.domain.AssessmentState, orvexa.domain.AssessmentAction>(orvexa.verify.AssessmentModel { bug: true })
+        .try_explore(.{ name: "orvexa_assessment_airlock_mutant_check", deadlock: false })
+        .verdict
+    verify.Proof.assert_violated(mutant)
+}

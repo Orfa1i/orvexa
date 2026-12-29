@@ -1,0 +1,272 @@
+namespace orvexa.domain
+
+// The assessment state machine: the single authority over how a case may move.
+// `AssessmentState.apply` is the only transition function; every pipeline step,
+// API call and model-check action goes through it.
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub enum AssessmentPhase {
+    Draft, Routed, Retrieving, Synthesized, InReview, Returned, Signed, Released, Rejected, Failed,
+}
+
+@derive(Eq, Hash, Copy, Show)
+pub enum RejectReason { InsufficientEvidence, UnsafeRecommendation, OutOfScope, Duplicate, Other }
+
+pub fn RejectReason.code(r: RejectReason) -> str {
+    match r {
+        .InsufficientEvidence => "insufficient_evidence"
+        .UnsafeRecommendation => "unsafe_recommendation"
+        .OutOfScope => "out_of_scope"
+        .Duplicate => "duplicate"
+        .Other => "other"
+    }
+}
+
+@derive(Eq, Hash, Copy, Show)
+pub enum FailureStage { Routing, Knowledge, Synthesis, Model }
+
+@derive(Eq, Hash, Copy, Show)
+pub enum AssessmentAction {
+    Route { agent: AgentId },
+    BeginRetrieval,
+    CompleteRetrieval { assessment: AssessmentRef },
+    FailRetrieval,
+    OpenReview,
+    ReturnForRevision,
+    Revise { assessment: AssessmentRef },
+    ReRetrieve,
+    Sign { clinician: ClinicianId, at: Timestamp },
+    Release { clinician: ClinicianId },
+    Reject { reason: RejectReason },
+}
+
+@derive(Eq, Hash, Copy, Show)
+pub enum TransitionError { IllegalTransition, NotSigner, RevisionLimit }
+
+@derive(Eq, Hash, Copy, Show)
+pub enum AssessmentState {
+    Draft,
+    Routed { agent: AgentId },
+    Retrieving { agent: AgentId, failures: FailureCount },
+    Synthesized { agent: AgentId, assessment: AssessmentRef, revision: Revision },
+    InReview { agent: AgentId, assessment: AssessmentRef, revision: Revision },
+    Returned { agent: AgentId, assessment: AssessmentRef, revision: Revision },
+    Signed { agent: AgentId, assessment: AssessmentRef, signature: Signature },
+    Released { agent: AgentId, assessment: AssessmentRef, signature: Signature },
+    Rejected { agent: AgentId, reason: RejectReason },
+    Failed { agent: AgentId, stage: FailureStage, attempts: FailureCount },
+}
+
+/// Maximum knowledge-retrieval retries before the case is parked as Failed.
+pub const MAX_RETRIEVAL_RETRIES: u64 = 4
+/// Maximum revision cycles before revision is refused. Kept small so the exhaustive model
+/// check enumerates the full revision boundary (0, 1, 2, and the refused third revision).
+pub const MAX_REVISIONS: u64 = 2
+
+pub fn AssessmentState.phase(st: AssessmentState) -> AssessmentPhase {
+    match st {
+        .Draft => .Draft
+        .Routed { .. } => .Routed
+        .Retrieving { .. } => .Retrieving
+        .Synthesized { .. } => .Synthesized
+        .InReview { .. } => .InReview
+        .Returned { .. } => .Returned
+        .Signed { .. } => .Signed
+        .Released { .. } => .Released
+        .Rejected { .. } => .Rejected
+        .Failed { .. } => .Failed
+    }
+}
+
+pub fn AssessmentState.is_terminal(st: AssessmentState) -> bool {
+    match AssessmentState.phase(st) {
+        .Released | .Rejected | .Failed => true
+        _ => false,
+    }
+}
+
+pub fn AssessmentState.is_released(st: AssessmentState) -> bool {
+    AssessmentState.phase(st) is .Released
+}
+
+pub fn AssessmentState.agent(st: AssessmentState) -> Option<AgentId> {
+    match st {
+        .Draft => .None
+        .Routed { agent } | .Retrieving { agent, .. } | .Synthesized { agent, .. }
+        | .InReview { agent, .. } | .Returned { agent, .. } | .Signed { agent, .. }
+        | .Released { agent, .. } | .Rejected { agent, .. } | .Failed { agent, .. } => .Some(agent),
+    }
+}
+
+/// Number of specialist agents currently assigned (a case may have at most one).
+pub fn AssessmentState.assigned_agents(st: AssessmentState) -> u64 {
+    if AssessmentState.agent(st) is .Some(_) { 1 } else { 0 }
+}
+
+pub fn AssessmentState.signature_of(st: AssessmentState) -> Option<Signature> {
+    match st {
+        .Signed { signature, .. } | .Released { signature, .. } => .Some(signature),
+        _ => .None,
+    }
+}
+
+pub fn AssessmentState.assessment_of(st: AssessmentState) -> Option<AssessmentRef> {
+    match st {
+        .Synthesized { assessment, .. } | .InReview { assessment, .. } | .Returned { assessment, .. }
+        | .Signed { assessment, .. } | .Released { assessment, .. } => .Some(assessment),
+        _ => .None,
+    }
+}
+
+pub fn AssessmentState.revision_of(st: AssessmentState) -> u64 {
+    match st {
+        .Synthesized { revision, .. } | .InReview { revision, .. } | .Returned { revision, .. } => revision,
+        _ => 0,
+    }
+}
+
+/// The open transition table, as data. Used by docs, tests and the API layer.
+@derive(Eq, Hash, Show)
+pub struct TransitionRule { pub from: AssessmentPhase, pub action: str, pub to: AssessmentPhase }
+
+pub fn transition_table() -> Vec<TransitionRule> {
+    [
+        TransitionRule { from: .Draft, action: "route", to: .Routed },
+        TransitionRule { from: .Routed, action: "begin_retrieval", to: .Retrieving },
+        TransitionRule { from: .Retrieving, action: "complete_retrieval", to: .Synthesized },
+        TransitionRule { from: .Retrieving, action: "fail_retrieval", to: .Retrieving },
+        TransitionRule { from: .Retrieving, action: "fail_retrieval_exhausted", to: .Failed },
+        TransitionRule { from: .Synthesized, action: "open_review", to: .InReview },
+        TransitionRule { from: .InReview, action: "return_for_revision", to: .Returned },
+        TransitionRule { from: .InReview, action: "sign", to: .Signed },
+        TransitionRule { from: .InReview, action: "reject", to: .Rejected },
+        TransitionRule { from: .Returned, action: "revise", to: .Synthesized },
+        TransitionRule { from: .Returned, action: "retrieve", to: .Retrieving },
+        TransitionRule { from: .Signed, action: "release", to: .Released },
+    ]
+}
+
+/// The airlock. The ONLY path to `Released` is from `Signed`, and `Signed` can only
+/// be built from `InReview` by `Sign` with a clinician id, which mints the signature.
+pub fn apply(st: AssessmentState, action: AssessmentAction) -> Result<AssessmentState, TransitionError> {
+    match (st, action) {
+        (.Draft, .Route { agent }) => .Ok(.Routed { agent }),
+
+        (.Routed { agent }, .BeginRetrieval) => .Ok(.Retrieving { agent, failures: FailureCount(0) }),
+
+        (.Retrieving { agent, failures }, .CompleteRetrieval { assessment }) => {
+            .Ok(.Synthesized { agent, assessment, revision: Revision(0) })
+        }
+
+        (.Retrieving { agent, failures }, .FailRetrieval) => {
+            if failures < MAX_RETRIEVAL_RETRIES {
+                match FailureCount.check(failures + 1) {
+                    .Some(next) => .Ok(.Retrieving { agent, failures: next }),
+                    .None => .Err(.RevisionLimit),
+                }
+            } else {
+                .Ok(.Failed { agent, stage: .Knowledge, attempts: failures })
+            }
+        }
+
+        (.Synthesized { agent, assessment, revision }, .OpenReview) => {
+            .Ok(.InReview { agent, assessment, revision })
+        }
+
+        (.InReview { agent, assessment, revision }, .ReturnForRevision) => {
+            .Ok(.Returned { agent, assessment, revision })
+        }
+
+        (.Returned { agent, assessment: _, revision }, .Revise { assessment }) => {
+            if revision >= MAX_REVISIONS { return .Err(.RevisionLimit) }
+            match Revision.check(revision + 1) {
+                .Some(next) => .Ok(.Synthesized { agent, assessment, revision: next }),
+                .None => .Err(.RevisionLimit),
+            }
+        }
+
+        (.Returned { agent, .. }, .ReRetrieve) => {
+            .Ok(.Retrieving { agent, failures: FailureCount(0) })
+        }
+
+        (.InReview { agent, assessment, .. }, .Sign { clinician, at }) => {
+            let signature = Signature.issue(clinician, at, assessment)
+            .Ok(.Signed { agent, assessment, signature })
+        }
+
+        (.InReview { agent, .. }, .Reject { reason }) => .Ok(.Rejected { agent, reason }),
+
+        (.Signed { agent, assessment, signature }, .Release { clinician }) => {
+            if signature.clinician != clinician { return .Err(.NotSigner) }
+            .Ok(.Released { agent, assessment, signature })
+        }
+
+        _ => .Err(.IllegalTransition),
+    }
+}
+
+// ---------------------------------------------------------------- invariants
+
+@derive(Eq, Hash, Copy, Show)
+pub enum Invariant {
+    ReleasedWithoutSignature,
+    SignedWithoutSignature,
+    SignatureAssessmentMismatch,
+    MultipleAgentsAssigned,
+    AgentMissing,
+    AssessmentMissing,
+    DraftHasAgent,
+    IllegalReleaseFromUnsigned,
+}
+
+pub fn Invariant.code(i: Invariant) -> str {
+    match i {
+        .ReleasedWithoutSignature => "released_without_signature"
+        .SignedWithoutSignature => "signed_without_signature"
+        .SignatureAssessmentMismatch => "signature_assessment_mismatch"
+        .MultipleAgentsAssigned => "multiple_agents_assigned"
+        .AgentMissing => "agent_missing"
+        .AssessmentMissing => "assessment_missing"
+        .DraftHasAgent => "draft_has_agent"
+        .IllegalReleaseFromUnsigned => "illegal_release_from_unsigned"
+    }
+}
+
+/// Every safety invariant that holds of a reachable state. Returns the violated ones.
+pub fn invariants_violated(st: AssessmentState) -> Vec<Invariant> {
+    let bad: Vec<Invariant> = []
+    let phase = AssessmentState.phase(st)
+    if AssessmentState.assigned_agents(st) > 1 { bad.push(.MultipleAgentsAssigned) }
+    match st {
+        .Draft => {
+            if AssessmentState.agent(st) is .Some(_) { bad.push(.DraftHasAgent) }
+        }
+        .Released { assessment, signature, .. } => {
+            // A released record always carries a clinician signature that binds the assessment.
+            if !Signature.valid(signature) || signature.clinician.raw() < 1 {
+                bad.push(.ReleasedWithoutSignature)
+            }
+            if !Signature.binds_to(signature, assessment) {
+                bad.push(.SignatureAssessmentMismatch)
+            }
+        }
+        .Signed { assessment, signature, .. } => {
+            if !Signature.valid(signature) { bad.push(.SignedWithoutSignature) }
+            if !Signature.binds_to(signature, assessment) { bad.push(.SignatureAssessmentMismatch) }
+        }
+        _ => {}
+    }
+    if phase != .Draft && AssessmentState.agent(st) is .None { bad.push(.AgentMissing) }
+    match phase {
+        .Synthesized | .InReview | .Returned | .Signed | .Released => {
+            if AssessmentState.assessment_of(st) is .None { bad.push(.AssessmentMissing) }
+        }
+        _ => {}
+    }
+    bad
+}
+
+pub fn AssessmentState.is_well_formed(st: AssessmentState) -> bool {
+    invariants_violated(st).is_empty()
+}
+

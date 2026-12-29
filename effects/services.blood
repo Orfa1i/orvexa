@@ -1,0 +1,541 @@
+namespace orvexa.effects
+
+// The effect surface. Every outside-world dependency in Orvexa is one of these services.
+// Real layers live here; fakes for offline tests live here and in tests/.
+//
+//   Clock      - wall-clock time as a refined orvexa.domain.Timestamp (never raw seconds)
+//   Db         - tenant-scoped persistence
+//   HttpCall   - outbound knowledge/model HTTP (PubMed, openFDA, RxNorm, model provider)
+//   Log        - PHI-free structured event log (opaque ids and enum codes only)
+//   Rand       - random source for retry jitter (seeded in tests)
+//   Env        - configuration lookup
+//   AuditSink  - append-only hash-chained audit log consumer of linear AuditTickets
+
+// ---------------------------------------------------------------- Clock
+
+pub service Clock {
+    fn now() -> orvexa.domain.Timestamp
+    /// Backoff wait. The fixed test clock returns immediately.
+    fn sleep_ms(ms: u64)
+}
+
+pub layer Clock.Fixed(at: orvexa.domain.Timestamp): Clock {
+    fn now() -> orvexa.domain.Timestamp { at }
+    fn sleep_ms(_ms: u64) {}
+}
+
+pub layer Clock.Live: Clock needs { std.sys.Clock } {
+    fn now() -> orvexa.domain.Timestamp {
+        let raw = std.sys.Clock.now()
+        orvexa.domain.Timestamp(raw % 4_102_444_800)
+    }
+    fn sleep_ms(ms: u64) {
+        let capped = if ms > 60_000 { 60_000 } else { ms }
+        std.sys.Clock.sleep(std.time.Duration { ns: (capped * 1_000_000).to_i64() })
+    }
+}
+
+// ---------------------------------------------------------------- Db
+
+@derive(Eq, Show)
+pub struct DbError { pub code: str }
+
+pub service Db {
+    fn allocate_case_id() -> orvexa.domain.CaseId fails { DbError }
+    fn insert_case(scope: orvexa.store.TenantScope, record: orvexa.domain.CaseRecord) -> () fails { DbError }
+    fn update_case(scope: orvexa.store.TenantScope, record: orvexa.domain.CaseRecord) -> () fails { DbError }
+    fn get_case(scope: orvexa.store.TenantScope, id: orvexa.domain.CaseId) -> Option<orvexa.domain.CaseRecord> fails { DbError }
+    fn list_cases(scope: orvexa.store.TenantScope) -> Vec<orvexa.domain.CaseRecord> fails { DbError }
+    fn count_cases(scope: orvexa.store.TenantScope) -> u64 fails { DbError }
+    fn find_idempotency(scope: orvexa.store.TenantScope, key: orvexa.domain.IdempotencyKey) -> Option<orvexa.domain.CaseId> fails { DbError }
+    fn remember_idempotency(scope: orvexa.store.TenantScope, key: orvexa.domain.IdempotencyKey, id: orvexa.domain.CaseId) -> () fails { DbError }
+    fn insert_tenant(record: orvexa.domain.TenantRecord) -> () fails { DbError }
+    fn tenant_by_key_digest(d: orvexa.domain.Digest) -> Option<orvexa.domain.TenantRecord> fails { DbError }
+    fn tenant_by_slug(slug: orvexa.domain.TenantSlug) -> Option<orvexa.domain.TenantRecord> fails { DbError }
+    fn list_tenants() -> Vec<orvexa.domain.TenantRecord> fails { DbError }
+}
+
+fn mutex_db_state() -> std.sync.Mutex<DbState> { std.sync.Mutex.new<DbState>(db_state_new()) }
+pub struct DbState {
+    tenants: Vec<orvexa.domain.TenantRecord>,
+    cases: Vec<orvexa.domain.CaseRecord>,
+    idempotency: Vec<(orvexa.domain.TenantId, orvexa.domain.IdempotencyKey, orvexa.domain.CaseId)>,
+    next_id: u64,
+}
+
+pub fn db_state_new() -> DbState {
+    DbState { tenants: [], cases: [], idempotency: [], next_id: 1 }
+}
+
+fn db_insert_case(mut st: DbState, scope: orvexa.store.TenantScope, record: orvexa.domain.CaseRecord) -> () fails { DbError } {
+    if record.tenant != orvexa.store.TenantScope.tenant(scope) { fail DbError { code: "tenant_mismatch" } }
+    for i in 0..st.cases.len() {
+        if st.cases[i].id == record.id {
+            if st.cases[i].tenant == record.tenant { fail DbError { code: "duplicate_case" } }
+        }
+    }
+    st.cases.push(record.clone())
+}
+
+fn db_update_case(mut st: DbState, scope: orvexa.store.TenantScope, record: orvexa.domain.CaseRecord) -> () fails { DbError } {
+    let want = orvexa.store.TenantScope.tenant(scope)
+    if record.tenant != want { fail DbError { code: "tenant_mismatch" } }
+    for i in 0..st.cases.len() {
+        if st.cases[i].id == record.id && st.cases[i].tenant == want {
+            st.cases[i] = record.clone()
+            return ()
+        }
+    }
+    fail DbError { code: "not_found" }
+}
+
+fn db_get_case(st: DbState, scope: orvexa.store.TenantScope, id: orvexa.domain.CaseId) -> Option<orvexa.domain.CaseRecord> fails { DbError } {
+    let want = orvexa.store.TenantScope.tenant(scope)
+    for i in 0..st.cases.len() {
+        let c = st.cases[i].clone()
+        if c.id == id && c.tenant == want { return .Some(c) }
+    }
+    .None
+}
+
+fn db_list_cases(st: DbState, scope: orvexa.store.TenantScope) -> Vec<orvexa.domain.CaseRecord> fails { DbError } {
+    let want = orvexa.store.TenantScope.tenant(scope)
+    let out: Vec<orvexa.domain.CaseRecord> = []
+    for i in 0..st.cases.len() {
+        if st.cases[i].tenant == want { out.push(st.cases[i].clone()) }
+    }
+    out
+}
+
+fn db_count_cases(st: DbState, scope: orvexa.store.TenantScope) -> u64 fails { DbError } {
+    let want = orvexa.store.TenantScope.tenant(scope)
+    let n: u64 = 0
+    for i in 0..st.cases.len() { if st.cases[i].tenant == want { n = n + 1 } }
+    n
+}
+
+fn db_find_idempotency(st: DbState, scope: orvexa.store.TenantScope, key: orvexa.domain.IdempotencyKey) -> Option<orvexa.domain.CaseId> fails { DbError } {
+    let want = orvexa.store.TenantScope.tenant(scope)
+    let kt = orvexa.domain.IdempotencyKey.text(key)
+    for i in 0..st.idempotency.len() {
+        let (t, k, id) = st.idempotency[i].clone()
+        if t == want && orvexa.domain.IdempotencyKey.text(k) == kt { return .Some(id) }
+    }
+    .None
+}
+
+fn db_remember_idempotency(mut st: DbState, scope: orvexa.store.TenantScope, key: orvexa.domain.IdempotencyKey, id: orvexa.domain.CaseId) -> () fails { DbError } {
+    let want = orvexa.store.TenantScope.tenant(scope)
+    st.idempotency.push((want, key.clone(), id))
+}
+
+fn db_insert_tenant(mut st: DbState, record: orvexa.domain.TenantRecord) -> () fails { DbError } {
+    for i in 0..st.tenants.len() {
+        if st.tenants[i].id == record.id || st.tenants[i].slug.text() == record.slug.text() {
+            fail DbError { code: "duplicate_tenant" }
+        }
+    }
+    st.tenants.push(record.clone())
+}
+
+fn db_tenant_by_key_digest(st: DbState, d: orvexa.domain.Digest) -> Option<orvexa.domain.TenantRecord> fails { DbError } {
+    if orvexa.domain.Digest.is_zero(d) { return .None }
+    for i in 0..st.tenants.len() {
+        if st.tenants[i].key_digest == d { return .Some(st.tenants[i].clone()) }
+    }
+    .None
+}
+
+fn db_tenant_by_slug(st: DbState, slug: orvexa.domain.TenantSlug) -> Option<orvexa.domain.TenantRecord> fails { DbError } {
+    for i in 0..st.tenants.len() {
+        if st.tenants[i].slug.text() == slug.text() { return .Some(st.tenants[i].clone()) }
+    }
+    .None
+}
+
+fn db_list_tenants(st: DbState) -> Vec<orvexa.domain.TenantRecord> fails { DbError } {
+    st.tenants.clone()
+}
+
+fn db_allocate_case_id(mut st: DbState) -> orvexa.domain.CaseId fails { DbError } {
+    let raw = st.next_id
+    if raw > 9_000_000_000_000_000_000 { fail DbError { code: "id_exhausted" } }
+    st.next_id = raw + 1
+    orvexa.domain.CaseId.from_raw(raw) ?? orvexa.domain.CaseId.first()
+}
+
+pub layer Db.Memory: Db {
+    let state: std.sync.Mutex<DbState> = mutex_db_state()
+
+    fn allocate_case_id() -> orvexa.domain.CaseId fails { DbError } {
+        state.with { mut st => db_allocate_case_id(mut st)? }
+    }
+    fn insert_case(scope: orvexa.store.TenantScope, record: orvexa.domain.CaseRecord) -> () fails { DbError } {
+        state.with { mut st => db_insert_case(mut st, scope, record)? }
+    }
+    fn update_case(scope: orvexa.store.TenantScope, record: orvexa.domain.CaseRecord) -> () fails { DbError } {
+        state.with { mut st => db_update_case(mut st, scope, record)? }
+    }
+    fn get_case(scope: orvexa.store.TenantScope, id: orvexa.domain.CaseId) -> Option<orvexa.domain.CaseRecord> fails { DbError } {
+        state.with { mut st => db_get_case(st, scope, id)? }
+    }
+    fn list_cases(scope: orvexa.store.TenantScope) -> Vec<orvexa.domain.CaseRecord> fails { DbError } {
+        state.with { mut st => db_list_cases(st, scope)? }
+    }
+    fn count_cases(scope: orvexa.store.TenantScope) -> u64 fails { DbError } {
+        state.with { mut st => db_count_cases(st, scope)? }
+    }
+    fn find_idempotency(scope: orvexa.store.TenantScope, key: orvexa.domain.IdempotencyKey) -> Option<orvexa.domain.CaseId> fails { DbError } {
+        state.with { mut st => db_find_idempotency(st, scope, key)? }
+    }
+    fn remember_idempotency(scope: orvexa.store.TenantScope, key: orvexa.domain.IdempotencyKey, id: orvexa.domain.CaseId) -> () fails { DbError } {
+        state.with { mut st => db_remember_idempotency(mut st, scope, key, id)? }
+    }
+    fn insert_tenant(record: orvexa.domain.TenantRecord) -> () fails { DbError } {
+        state.with { mut st => db_insert_tenant(mut st, record)? }
+    }
+    fn tenant_by_key_digest(d: orvexa.domain.Digest) -> Option<orvexa.domain.TenantRecord> fails { DbError } {
+        state.with { mut st => db_tenant_by_key_digest(st, d)? }
+    }
+    fn tenant_by_slug(slug: orvexa.domain.TenantSlug) -> Option<orvexa.domain.TenantRecord> fails { DbError } {
+        state.with { mut st => db_tenant_by_slug(st, slug)? }
+    }
+    fn list_tenants() -> Vec<orvexa.domain.TenantRecord> fails { DbError } {
+        state.with { mut st => db_list_tenants(st)? }
+    }
+}
+
+// ---------------------------------------------------------------- HttpCall
+
+@derive(Eq, Copy, Show)
+pub enum HttpVerb { Get, Post }
+
+@derive(Eq, Show)
+pub struct ExternalRequest {
+    pub source: orvexa.domain.KnowledgeSource,
+    pub verb: HttpVerb,
+    pub url: str,
+    pub body: Option<str>,
+    pub timeout_ms: u64,
+}
+
+@derive(Eq, Show)
+pub struct ExternalResponse {
+    pub status: u64,
+    pub body: str,
+}
+
+@derive(Eq, Copy, Show)
+pub struct ExternalFailure {
+    pub source: orvexa.domain.KnowledgeSource,
+    pub reason: TransportReason,
+}
+
+@derive(Eq, Copy, Show)
+pub enum TransportReason { Transport, BadResponse, Timeout, Refused }
+
+pub fn TransportReason.code(r: TransportReason) -> str {
+    match r {
+        .Transport => "transport"
+        .BadResponse => "bad_response"
+        .Timeout => "timeout"
+        .Refused => "refused"
+    }
+}
+
+/// Every outbound HTTP call in the product goes through this service. Tests provide
+/// `HttpCall.ViaCall` on top of `http.Call.Loopback` (no sockets), or `HttpCall.Fail`.
+pub service HttpCall {
+    fn call(req: ExternalRequest) -> ExternalResponse fails { ExternalFailure }
+}
+
+/// Real transport: adapts Orvexa's `HttpCall` onto `pkg/http`'s `http.Call`.
+/// The HTTP `Call` service is the only place sockets or loopback framing happen.
+pub layer HttpCall.ViaCall: HttpCall needs { http.Call } {
+    fn call(req: ExternalRequest) -> ExternalResponse fails { ExternalFailure } {
+        let base = match req.verb {
+            .Get => http.ClientRequest.get(req.url)
+            .Post => http.ClientRequest.post(req.url)
+        }
+        let with_body = match req.body {
+            .Some(b) => base.with_text_body(b.clone())
+            .None => base
+        }
+        let timeout = http.ClientTimeout { connect_ms: req.timeout_ms, headers_ms: req.timeout_ms, total_ms: req.timeout_ms, idle_ms: req.timeout_ms }
+        let prepared = with_body.with_timeout(timeout).with_max_response_bytes(2_097_152)
+        let resp = try { http.Call.execute(prepared)? } catch {
+            _ => fail ExternalFailure { source: req.source, reason: .Transport }
+        }
+        let status: u64 = resp.status.to_u64()
+        let body = try { resp.text()? } catch {
+            _ => fail ExternalFailure { source: req.source, reason: .BadResponse }
+        }
+        ExternalResponse { status, body }
+    }
+}
+
+/// Test layer: every call fails with the given reason (failure injection).
+pub layer HttpCall.Fail(reason: TransportReason): HttpCall {
+    fn call(req: ExternalRequest) -> ExternalResponse fails { ExternalFailure } {
+        fail ExternalFailure { source: req.source, reason }
+    }
+}
+
+/// Test layer: every call returns the same canned response.
+pub layer HttpCall.Fixed(reply: ExternalResponse): HttpCall {
+    fn call(_req: ExternalRequest) -> ExternalResponse fails { ExternalFailure } {
+        ExternalResponse { status: reply.status, body: reply.body.clone() }
+    }
+}
+
+// ---------------------------------------------------------------- Log (PHI-free by construction)
+
+@derive(Eq, Copy, Show)
+pub enum LogLevel { Info, Warn, Error }
+
+@derive(Eq, Copy, Show)
+pub enum LogCode {
+    CaseAccepted,
+    IdempotentReplay,
+    AuthRejected,
+    CaseRouted,
+    RetrievalAttempt,
+    RetrievalSourceFailed,
+    AssessmentSynthesized,
+    ReviewOpened,
+    CaseReturned,
+    CaseSigned,
+    CaseReleased,
+    CaseRejected,
+    PipelineFailed,
+    DbError,
+    TenantProvisioned,
+}
+
+pub fn LogCode.code(c: LogCode) -> str {
+    match c {
+        .CaseAccepted => "case_accepted"
+        .IdempotentReplay => "idempotent_replay"
+        .AuthRejected => "auth_rejected"
+        .CaseRouted => "case_routed"
+        .RetrievalAttempt => "retrieval_attempt"
+        .RetrievalSourceFailed => "retrieval_source_failed"
+        .AssessmentSynthesized => "assessment_synthesized"
+        .ReviewOpened => "review_opened"
+        .CaseReturned => "case_returned"
+        .CaseSigned => "case_signed"
+        .CaseReleased => "case_released"
+        .CaseRejected => "case_rejected"
+        .PipelineFailed => "pipeline_failed"
+        .DbError => "db_error"
+        .TenantProvisioned => "tenant_provisioned"
+    }
+}
+
+/// A log record carries only an event code and opaque numeric ids. It has no field capable of
+/// holding free text, a patient identifier or a model output, so PHI cannot reach the log.
+@derive(Eq, Copy, Show)
+pub struct LogEntry {
+    pub level: LogLevel,
+    pub code: LogCode,
+    pub tenant_ref: Option<orvexa.domain.TenantId> = .None,
+    pub case_ref: Option<orvexa.domain.CaseId> = .None,
+    pub agent_ref: Option<orvexa.domain.AgentId> = .None,
+}
+
+pub fn LogEntry.info(code: LogCode) -> LogEntry { LogEntry { level: .Info, code } }
+
+pub service Log {
+    fn emit(entry: LogEntry)
+    fn recorded() -> Vec<LogEntry>
+}
+
+fn mutex_log_entries() -> std.sync.Mutex<Vec<LogEntry>> { std.sync.Mutex.new<Vec<LogEntry>>([]) }
+
+pub layer Log.Memory: Log {
+    let entries: std.sync.Mutex<Vec<LogEntry>> = mutex_log_entries()
+    fn emit(entry: LogEntry) {
+        entries.with { mut xs => xs.push(entry) }
+    }
+    fn recorded() -> Vec<LogEntry> {
+        entries.with { xs => xs.clone() }
+    }
+}
+
+pub layer Log.Stdio: Log needs { std.sys.Stdio } {
+    let entries: std.sync.Mutex<Vec<LogEntry>> = mutex_log_entries()
+    fn emit(entry: LogEntry) {
+        entries.with { mut xs => xs.push(entry) }
+        std.sys.Stdio.eprintln("orvexa.log code=${LogCode.code(entry.code)}")
+    }
+    fn recorded() -> Vec<LogEntry> {
+        entries.with { xs => xs.clone() }
+    }
+}
+
+// ---------------------------------------------------------------- Rand
+
+pub service Rand {
+    fn next_u64() -> u64
+}
+
+pub layer Rand.Fixed(value: u64): Rand {
+    fn next_u64() -> u64 { value }
+}
+
+fn rand_step(mut state: u64, mix: u64) -> u64 {
+    state = std.rand.splitmix_mix(state + mix)
+    state
+}
+
+fn mutex_u64(v: u64) -> std.sync.Mutex<u64> { std.sync.Mutex.new<u64>(v) }
+
+pub layer Rand.Sequence(seed: u64): Rand {
+    let state: std.sync.Mutex<u64> = mutex_u64(seed)
+    fn next_u64() -> u64 {
+        state.with { mut s => rand_step(mut s, 0x9E37_79B9_7F4A_7C15) }
+    }
+}
+
+pub layer Rand.Live: Rand needs { std.sys.Clock } {
+    let state: std.sync.Mutex<u64> = mutex_u64(0)
+    fn next_u64() -> u64 {
+        state.with { mut s => rand_step(mut s, std.sys.Clock.now() + 1) }
+    }
+}
+
+// ---------------------------------------------------------------- Env
+
+@derive(Eq, Copy, Show)
+pub enum EnvKey { ModelBaseUrl, KnowledgeBaseUrl, HttpPort, DefaultTenantSlug, DefaultTenantKey, DefaultClinicianId }
+
+pub fn EnvKey.var_name(k: EnvKey) -> str {
+    match k {
+        .ModelBaseUrl => "ORVEXA_MODEL_BASE_URL"
+        .KnowledgeBaseUrl => "ORVEXA_KNOWLEDGE_BASE_URL"
+        .HttpPort => "ORVEXA_HTTP_PORT"
+        .DefaultTenantSlug => "ORVEXA_DEFAULT_TENANT_SLUG"
+        .DefaultTenantKey => "ORVEXA_DEFAULT_TENANT_KEY"
+        .DefaultClinicianId => "ORVEXA_DEFAULT_CLINICIAN_ID"
+    }
+}
+
+pub service Env {
+    fn get(key: EnvKey) -> Option<str>
+}
+
+pub layer Env.Empty: Env {
+    fn get(_key: EnvKey) -> Option<str> { .None }
+}
+
+pub layer Env.Values(values: Vec<(EnvKey, str)>): Env {
+    fn get(key: EnvKey) -> Option<str> {
+        for i in 0..values.len() {
+            let (k, v) = values[i]
+            if k == key { return .Some(v.clone()) }
+        }
+        .None
+    }
+}
+
+pub layer Env.System: Env needs { std.sys.Env } {
+    fn get(key: EnvKey) -> Option<str> {
+        std.sys.Env.var(EnvKey.var_name(key))
+    }
+}
+
+// ---------------------------------------------------------------- AuditSink
+
+pub service AuditSink {
+    /// Consume a linear audit ticket by appending it to the tenant's hash chain.
+    fn emit(move ticket: orvexa.audit.AuditTicket) -> orvexa.audit.AuditEntry
+    /// Consume a linear audit ticket without appending (deliberate, explicit choice only).
+    fn discard(move ticket: orvexa.audit.AuditTicket)
+    fn entries(tenant: orvexa.domain.TenantId) -> Vec<orvexa.audit.AuditEntry>
+    fn log(tenant: orvexa.domain.TenantId) -> orvexa.audit.AuditLog
+    fn verify(tenant: orvexa.domain.TenantId) -> bool
+}
+
+pub struct AuditState {
+    entries: Vec<orvexa.audit.AuditEntry>,
+}
+
+pub fn audit_state_new() -> AuditState { AuditState { entries: [] } }
+
+fn audit_emit(mut st: AuditState, move ticket: orvexa.audit.AuditTicket) -> orvexa.audit.AuditEntry {
+    let tenant = orvexa.audit.AuditTicket.tenant(ticket)
+    let at = orvexa.audit.AuditTicket.at(ticket)
+    let kind = orvexa.audit.AuditTicket.kind(ticket)
+    let prev = orvexa.domain.Digest.zero()
+    let seq_raw: u64 = 1
+    for i in 0..st.entries.len() {
+        if st.entries[i].tenant == tenant {
+            prev = st.entries[i].hash
+            seq_raw = st.entries[i].seq.raw() + 1
+        }
+    }
+    let seq = orvexa.domain.AuditSeq.from_raw(seq_raw) ?? orvexa.domain.AuditSeq.first()
+    let hash = orvexa.domain.audit_link(prev, tenant, seq, at, kind)
+    let entry = orvexa.audit.AuditEntry { seq, tenant, at, kind, prev, hash }
+    st.entries.push(entry.clone())
+    // Consume the linear ticket: its authority has been transferred to the appended entry.
+    orvexa.audit.AuditTicket.discard(move ticket)
+    entry
+}
+
+fn audit_entries_for(st: AuditState, tenant: orvexa.domain.TenantId) -> Vec<orvexa.audit.AuditEntry> {
+    let out: Vec<orvexa.audit.AuditEntry> = []
+    for i in 0..st.entries.len() {
+        if st.entries[i].tenant == tenant { out.push(st.entries[i]) }
+    }
+    out
+}
+
+fn mutex_audit_state() -> std.sync.Mutex<AuditState> { std.sync.Mutex.new<AuditState>(audit_state_new()) }
+
+pub layer AuditSink.Memory: AuditSink {
+    let state: std.sync.Mutex<AuditState> = mutex_audit_state()
+
+    fn emit(move ticket: orvexa.audit.AuditTicket) -> orvexa.audit.AuditEntry {
+        state.with { mut st => audit_emit(mut st, move ticket) }
+    }
+    fn discard(move ticket: orvexa.audit.AuditTicket) {
+        orvexa.audit.AuditTicket.discard(move ticket)
+    }
+    fn entries(tenant: orvexa.domain.TenantId) -> Vec<orvexa.audit.AuditEntry> {
+        state.with { st => audit_entries_for(st, tenant) }
+    }
+    fn log(tenant: orvexa.domain.TenantId) -> orvexa.audit.AuditLog {
+        orvexa.audit.AuditLog.from_entries(tenant, state.with { st => audit_entries_for(st, tenant) })
+    }
+    fn verify(tenant: orvexa.domain.TenantId) -> bool {
+        let entries = state.with { st => audit_entries_for(st, tenant) }
+        orvexa.audit.AuditLog.verify_chain(orvexa.audit.AuditLog.from_entries(tenant, move entries))
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

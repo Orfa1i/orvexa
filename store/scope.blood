@@ -1,0 +1,19 @@
+namespace orvexa.store
+
+// Tenant scoping tokens. The private `tenant` field means callers outside this module can
+// only mint a scope from a verified tenant token, never from a bare orvexa.domain.TenantId.
+
+pub struct TenantScope { tenant: orvexa.domain.TenantId }
+
+pub fn TenantScope.of_verified(tenant: orvexa.domain.TenantId) -> TenantScope {
+    TenantScope { tenant }
+}
+
+pub fn TenantScope.tenant(scope: TenantScope) -> orvexa.domain.TenantId {
+    scope.tenant
+}
+
+pub fn TenantScope.same(a: TenantScope, b: TenantScope) -> bool {
+    a.tenant == b.tenant
+}
+

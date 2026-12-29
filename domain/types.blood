@@ -1,0 +1,465 @@
+namespace orvexa.domain
+
+// Orvexa domain vocabulary. Pure data: no `needs`, no I/O.
+// Every public domain signature uses a named refined type or a validated wrapper,
+// never a bare u64 / str.
+
+// ---------------------------------------------------------------- refined scalars
+
+pub type IdRaw = u64 where self >= 1
+pub type AgeMonths = u64 where self <= 2_400
+pub type HeartRateBpm = u64 where self >= 20 && self <= 300
+pub type SystolicMmhg = u64 where self >= 40 && self <= 300
+pub type DiastolicMmhg = u64 where self >= 20 && self <= 200
+pub type TemperatureDeciC = u64 where self >= 300 && self <= 450
+pub type RespiratoryRate = u64 where self >= 4 && self <= 80
+pub type OxygenSaturation = u64 where self <= 100
+pub type DoseAmount = u64 where self >= 1 && self <= 100_000
+pub type PageSizeRaw = u64 where self >= 1 && self <= 100
+pub type RetryBudget = u64 where self <= 4
+pub type FailureCount = u64 where self <= 4
+pub type Revision = u64 where self <= 10_000
+pub type CitationCount = u64 where self <= 64
+pub type SourceCount = u64 where self <= 4
+pub type ConfidencePercent = u64 where self <= 100
+pub type Timestamp = u64 where self <= 4_102_444_800
+
+// ---------------------------------------------------------------- identifiers
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub struct TenantId { raw: IdRaw }
+pub fn TenantId.from_raw(n: u64) -> Option<TenantId> {
+    if IdRaw.check(n) is .Some(v) { .Some(TenantId { raw: v }) } else { .None }
+}
+pub fn TenantId.raw(t: TenantId) -> u64 { t.raw }
+pub fn TenantId.first() -> TenantId { TenantId { raw: IdRaw(1) } }
+pub fn TenantId.successor(t: TenantId) -> Option<TenantId> { TenantId.from_raw(t.raw() + 1) }
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub struct ClinicianId { raw: IdRaw }
+pub fn ClinicianId.from_raw(n: u64) -> Option<ClinicianId> {
+    if IdRaw.check(n) is .Some(v) { .Some(ClinicianId { raw: v }) } else { .None }
+}
+pub fn ClinicianId.raw(c: ClinicianId) -> u64 { c.raw }
+pub fn ClinicianId.first() -> ClinicianId { ClinicianId { raw: IdRaw(1) } }
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub struct PatientId { raw: IdRaw }
+pub fn PatientId.from_raw(n: u64) -> Option<PatientId> {
+    if IdRaw.check(n) is .Some(v) { .Some(PatientId { raw: v }) } else { .None }
+}
+pub fn PatientId.raw(p: PatientId) -> u64 { p.raw }
+pub fn PatientId.first() -> PatientId { PatientId { raw: IdRaw(1) } }
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub struct CaseId { raw: IdRaw }
+pub fn CaseId.from_raw(n: u64) -> Option<CaseId> {
+    if IdRaw.check(n) is .Some(v) { .Some(CaseId { raw: v }) } else { .None }
+}
+pub fn CaseId.raw(c: CaseId) -> u64 { c.raw }
+pub fn CaseId.first() -> CaseId { CaseId { raw: IdRaw(1) } }
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub struct AgentId { raw: IdRaw }
+pub fn AgentId.from_raw(n: u64) -> Option<AgentId> {
+    if IdRaw.check(n) is .Some(v) { .Some(AgentId { raw: v }) } else { .None }
+}
+pub fn AgentId.raw(a: AgentId) -> u64 { a.raw }
+pub fn AgentId.first() -> AgentId { AgentId { raw: IdRaw(1) } }
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub struct AssessmentId { raw: IdRaw }
+pub fn AssessmentId.from_raw(n: u64) -> Option<AssessmentId> {
+    if IdRaw.check(n) is .Some(v) { .Some(AssessmentId { raw: v }) } else { .None }
+}
+pub fn AssessmentId.raw(a: AssessmentId) -> u64 { a.raw }
+pub fn AssessmentId.first() -> AssessmentId { AssessmentId { raw: IdRaw(1) } }
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub struct CitationId { raw: IdRaw }
+pub fn CitationId.from_raw(n: u64) -> Option<CitationId> {
+    if IdRaw.check(n) is .Some(v) { .Some(CitationId { raw: v }) } else { .None }
+}
+pub fn CitationId.raw(c: CitationId) -> u64 { c.raw }
+pub fn CitationId.first() -> CitationId { CitationId { raw: IdRaw(1) } }
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub struct AuditSeq { raw: IdRaw }
+pub fn AuditSeq.from_raw(n: u64) -> Option<AuditSeq> {
+    if IdRaw.check(n) is .Some(v) { .Some(AuditSeq { raw: v }) } else { .None }
+}
+pub fn AuditSeq.raw(s: AuditSeq) -> u64 { s.raw }
+pub fn AuditSeq.successor(s: AuditSeq) -> Option<AuditSeq> { AuditSeq.from_raw(s.raw() + 1) }
+pub fn AuditSeq.first() -> AuditSeq { AuditSeq { raw: IdRaw(1) } }
+
+// ---------------------------------------------------------------- validated text
+
+pub struct TenantSlug { text: str }
+pub fn TenantSlug.parse(s: str) -> Option<TenantSlug> {
+    if s.len() < 3 || s.len() > 32 { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lower = b >= 97 && b <= 122
+        let digit = b >= 48 && b <= 57
+        let dash = b == 45
+        if !(lower || digit || (dash && i > 0 && i + 1 < s.len())) { return .None }
+    }
+    .Some(TenantSlug { text: s.clone() })
+}
+pub fn TenantSlug.text(slug: TenantSlug) -> str { slug.text.clone() }
+
+/// ICD-10 style shape: one letter, two digits, optional '.' and 1-4 alphanumerics.
+pub struct IcdCode { text: str }
+pub fn IcdCode.parse(s: str) -> Option<IcdCode> {
+    let n = s.len()
+    if n < 3 || n > 8 { return .None }
+    let b0 = s.byte(0)
+    if !((b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122)) { return .None }
+    for i in 1..3 {
+        let b = s.byte(i)
+        if !(b >= 48 && b <= 57) { return .None }
+    }
+    if n == 3 { return .Some(IcdCode { text: s.clone() }) }
+    if s.byte(3) != 46 { return .None }
+    if n == 4 || n > 8 { return .None }
+    for i in 4..n {
+        let b = s.byte(i)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let digit = b >= 48 && b <= 57
+        if !(alpha || digit) { return .None }
+    }
+    .Some(IcdCode { text: s.clone() })
+}
+pub fn IcdCode.text(code: IcdCode) -> str { code.text.clone() }
+
+/// Client-supplied idempotency key: 8-64 chars of [A-Za-z0-9_-].
+pub struct IdempotencyKey { text: str }
+pub fn IdempotencyKey.parse(s: str) -> Option<IdempotencyKey> {
+    if s.len() < 8 || s.len() > 64 { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let digit = b >= 48 && b <= 57
+        if !(alpha || digit || b == 45 || b == 95) { return .None }
+    }
+    .Some(IdempotencyKey { text: s.clone() })
+}
+pub fn IdempotencyKey.text(k: IdempotencyKey) -> str { k.text.clone() }
+
+/// Tenant API key supplied on the wire: 16-96 chars of [A-Za-z0-9_-].
+pub struct ApiKey { text: str }
+pub fn ApiKey.parse(s: str) -> Option<ApiKey> {
+    if s.len() < 16 || s.len() > 96 { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let digit = b >= 48 && b <= 57
+        if !(alpha || digit || b == 45 || b == 95) { return .None }
+    }
+    .Some(ApiKey { text: s.clone() })
+}
+pub fn ApiKey.text(k: ApiKey) -> str { k.text.clone() }
+
+// ---------------------------------------------------------------- digests
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub struct Digest { pub hi: u64, pub lo: u64 }
+
+pub fn Digest.zero() -> Digest { Digest { hi: 0, lo: 0 } }
+pub fn Digest.is_zero(d: Digest) -> bool { d.hi == 0 && d.lo == 0 }
+
+pub fn digest_text(s: str) -> Digest {
+    let h = std.hash.blake3(std.bytes.of_str(s))
+    Digest { hi: std.bytes.load_u64_be(h, 0), lo: std.bytes.load_u64_be(h, 8) }
+}
+
+// ---------------------------------------------------------------- clinical data
+
+@derive(Eq, Hash, Copy, Show)
+pub enum Sex { Female, Male, Other, Unknown }
+
+@derive(Eq, Hash, Copy, Show)
+pub struct Patient { pub id: PatientId, pub age_months: AgeMonths, pub sex: Sex }
+
+pub fn Patient.from_raw(id: u64, age_months: u64, sex: Sex) -> Option<Patient> {
+    match (PatientId.from_raw(id), AgeMonths.check(age_months)) {
+        (.Some(pid), .Some(age)) => .Some(Patient { id: pid, age_months: age, sex }),
+        _ => .None,
+    }
+}
+
+pub struct Vitals {
+    pub heart_rate: Option<HeartRateBpm> = .None,
+    pub systolic: Option<SystolicMmhg> = .None,
+    pub diastolic: Option<DiastolicMmhg> = .None,
+    pub temperature: Option<TemperatureDeciC> = .None,
+    pub respiratory_rate: Option<RespiratoryRate> = .None,
+    pub oxygen_saturation: Option<OxygenSaturation> = .None,
+}
+
+pub fn Vitals.empty() -> Vitals { Vitals {} }
+
+pub fn Vitals.with_heart_rate(v: Vitals, bpm: u64) -> Option<Vitals> {
+    if HeartRateBpm.check(bpm) is .Some(x) { .Some(Vitals { heart_rate: .Some(x), ..v }) } else { .None }
+}
+pub fn Vitals.with_systolic(v: Vitals, mmhg: u64) -> Option<Vitals> {
+    if SystolicMmhg.check(mmhg) is .Some(x) { .Some(Vitals { systolic: .Some(x), ..v }) } else { .None }
+}
+pub fn Vitals.with_diastolic(v: Vitals, mmhg: u64) -> Option<Vitals> {
+    if DiastolicMmhg.check(mmhg) is .Some(x) { .Some(Vitals { diastolic: .Some(x), ..v }) } else { .None }
+}
+pub fn Vitals.with_temperature_deci_c(v: Vitals, deci_c: u64) -> Option<Vitals> {
+    if TemperatureDeciC.check(deci_c) is .Some(x) { .Some(Vitals { temperature: .Some(x), ..v }) } else { .None }
+}
+pub fn Vitals.with_respiratory_rate(v: Vitals, rate: u64) -> Option<Vitals> {
+    if RespiratoryRate.check(rate) is .Some(x) { .Some(Vitals { respiratory_rate: .Some(x), ..v }) } else { .None }
+}
+pub fn Vitals.with_oxygen_saturation(v: Vitals, spo2: u64) -> Option<Vitals> {
+    if OxygenSaturation.check(spo2) is .Some(x) { .Some(Vitals { oxygen_saturation: .Some(x), ..v }) } else { .None }
+}
+
+pub fn Vitals.checked(hr: u64, sys: u64, dia: u64, temp_deci_c: u64, rr: u64, spo2: u64) -> Option<Vitals> {
+    match (
+        HeartRateBpm.check(hr), SystolicMmhg.check(sys), DiastolicMmhg.check(dia),
+        TemperatureDeciC.check(temp_deci_c), RespiratoryRate.check(rr), OxygenSaturation.check(spo2),
+    ) {
+        (.Some(h), .Some(s), .Some(d), .Some(t), .Some(r), .Some(o)) => .Some(Vitals {
+            heart_rate: .Some(h), systolic: .Some(s), diastolic: .Some(d),
+            temperature: .Some(t), respiratory_rate: .Some(r), oxygen_saturation: .Some(o),
+        }),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub enum DoseUnit { Milligram, Microgram, Gram, Milliliter, Unit, Tablet }
+
+@derive(Eq, Hash, Copy, Show)
+pub struct Dosage { pub amount: DoseAmount, pub unit: DoseUnit }
+
+pub fn Dosage.checked(amount: u64, unit: DoseUnit) -> Option<Dosage> {
+    if DoseAmount.check(amount) is .Some(a) { .Some(Dosage { amount: a, unit }) } else { .None }
+}
+
+// ---------------------------------------------------------------- specialties & agents
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub enum Specialty { InternalMedicine, Cardiology, Neurology, Paediatrics, EmergencyMedicine }
+
+pub fn Specialty.code(sp: Specialty) -> str {
+    match sp {
+        .InternalMedicine => "internal_medicine"
+        .Cardiology => "cardiology"
+        .Neurology => "neurology"
+        .Paediatrics => "paediatrics"
+        .EmergencyMedicine => "emergency_medicine"
+    }
+}
+
+pub fn Specialty.agent_label(sp: Specialty) -> str {
+    match sp {
+        .InternalMedicine => "Internal Medicine agent"
+        .Cardiology => "Cardiology agent"
+        .Neurology => "Neurology agent"
+        .Paediatrics => "Paediatrics agent"
+        .EmergencyMedicine => "Emergency Medicine agent"
+    }
+}
+
+pub fn Specialty.from_code(code: str) -> Option<Specialty> {
+    match code {
+        "internal_medicine" => .Some(.InternalMedicine)
+        "cardiology" => .Some(.Cardiology)
+        "neurology" => .Some(.Neurology)
+        "paediatrics" => .Some(.Paediatrics)
+        "emergency_medicine" => .Some(.EmergencyMedicine)
+        _ => .None,
+    }
+}
+
+pub fn Specialty.all() -> Vec<Specialty> {
+    [.InternalMedicine, .Cardiology, .Neurology, .Paediatrics, .EmergencyMedicine]
+}
+
+pub fn Specialty.agent_id(sp: Specialty) -> Option<AgentId> {
+    match sp {
+        .InternalMedicine => AgentId.from_raw(1)
+        .Cardiology => AgentId.from_raw(2)
+        .Neurology => AgentId.from_raw(3)
+        .Paediatrics => AgentId.from_raw(4)
+        .EmergencyMedicine => AgentId.from_raw(5)
+    }
+}
+
+pub fn Specialty.from_agent_id(id: AgentId) -> Option<Specialty> {
+    match id.raw() {
+        1 => .Some(.InternalMedicine)
+        2 => .Some(.Cardiology)
+        3 => .Some(.Neurology)
+        4 => .Some(.Paediatrics)
+        5 => .Some(.EmergencyMedicine)
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------- knowledge & assessments
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub enum KnowledgeSource { PubMed, OpenFda, RxNorm, Model }
+
+pub fn KnowledgeSource.code(s: KnowledgeSource) -> str {
+    match s {
+        .PubMed => "pubmed"
+        .OpenFda => "openfda"
+        .RxNorm => "rxnorm"
+        .Model => "model"
+    }
+}
+
+pub fn KnowledgeSource.all_evidence() -> Vec<KnowledgeSource> {
+    [.PubMed, .OpenFda, .RxNorm]
+}
+
+@derive(Eq, Hash, Ord, Copy, Show)
+pub enum ConfidenceBand { High, Moderate, Low, Insufficient }
+
+pub fn ConfidenceBand.code(b: ConfidenceBand) -> str {
+    match b {
+        .High => "high"
+        .Moderate => "moderate"
+        .Low => "low"
+        .Insufficient => "insufficient"
+    }
+}
+
+pub fn ConfidenceBand.rank(b: ConfidenceBand) -> u64 {
+    match b {
+        .High => 3
+        .Moderate => 2
+        .Low => 1
+        .Insufficient => 0
+    }
+}
+
+pub fn ConfidenceBand.from_rank(r: u64) -> ConfidenceBand {
+    match r {
+        3 => .High
+        2 => .Moderate
+        1 => .Low
+        _ => .Insufficient
+    }
+}
+
+@derive(Eq, Hash, Copy, Show)
+pub struct AssessmentRef {
+    pub id: AssessmentId,
+    pub confidence: ConfidenceBand,
+    pub citations: CitationCount,
+    pub sources_failed: SourceCount,
+    pub digest: Digest,
+}
+
+pub fn AssessmentRef.placeholder(confidence: ConfidenceBand, digest: Digest) -> AssessmentRef {
+    AssessmentRef {
+        id: AssessmentId { raw: IdRaw(1) },
+        confidence,
+        citations: CitationCount(0),
+        sources_failed: SourceCount(0),
+        digest,
+    }
+}
+
+pub fn AssessmentRef.sample(id_raw: u64, confidence: ConfidenceBand, citations: u64, sources_failed: u64, digest: Digest) -> Option<AssessmentRef> {
+    match (AssessmentId.from_raw(id_raw), CitationCount.check(citations), SourceCount.check(sources_failed)) {
+        (.Some(id), .Some(c), .Some(f)) => .Some(AssessmentRef { id, confidence, citations: c, sources_failed: f, digest }),
+        _ => .None,
+    }
+}
+
+pub struct Citation {
+    pub id: CitationId,
+    pub source: KnowledgeSource,
+    pub reference: str,
+    pub title: str,
+}
+
+pub struct Assessment {
+    pub id: AssessmentId,
+    pub tenant: TenantId,
+    pub case_id: CaseId,
+    pub agent: AgentId,
+    pub specialty: Specialty,
+    pub summary: str,
+    pub differential: Vec<str>,
+    pub plan: Vec<str>,
+    pub citations: Vec<Citation>,
+    pub confidence: ConfidenceBand,
+    pub sources_failed: Vec<KnowledgeSource>,
+    pub model_name: str,
+}
+
+/// Deterministic fingerprint of the clinician-visible assessment body.
+pub fn Assessment.ref_of(a: Assessment) -> AssessmentRef {
+    let b = std.bytes.Bytes.new()
+    b.push_str("orvexa-assessment-v1|")
+    b.push_u64(a.id.raw())
+    b.push_byte(124)
+    b.push_u64(a.agent.raw())
+    b.push_byte(124)
+    b.push_str(a.summary)
+    b.push_byte(124)
+    for d in a.differential {
+        b.push_str(d)
+        b.push_byte(31)
+    }
+    b.push_byte(124)
+    for p in a.plan {
+        b.push_str(p)
+        b.push_byte(31)
+    }
+    b.push_byte(124)
+    b.push_u64(a.citations.len())
+    b.push_byte(124)
+    b.push_str(ConfidenceBand.code(a.confidence))
+    b.push_byte(124)
+    for f in a.sources_failed {
+        b.push_str(KnowledgeSource.code(f))
+        b.push_byte(44)
+    }
+    let h = std.hash.blake3(b.view_of())
+    AssessmentRef {
+        id: a.id,
+        confidence: a.confidence,
+        citations: CitationCount.check(a.citations.len()) ?? CitationCount(64),
+        sources_failed: SourceCount.check(a.sources_failed.len()) ?? SourceCount(4),
+        digest: Digest { hi: std.bytes.load_u64_be(h, 0), lo: std.bytes.load_u64_be(h, 8) },
+    }
+}
+
+// ---------------------------------------------------------------- signature
+
+@derive(Eq, Hash, Copy, Show)
+pub struct Signature {
+    pub clinician: ClinicianId,
+    pub signed_at: Timestamp,
+    pub assessment_digest: Digest,
+    pub attestation: Digest,
+}
+
+pub fn Signature.issue(clinician: ClinicianId, at: Timestamp, assessment: AssessmentRef) -> Signature {
+    let d = assessment.digest
+    let at_u: u64 = at
+    let msg = "orvexa-clinician-attestation-v1|${clinician.raw()}|${at_u}|${assessment.id.raw()}|${d.hi}|${d.lo}|${ConfidenceBand.code(assessment.confidence)}"
+    Signature { clinician, signed_at: at, assessment_digest: d, attestation: digest_text(msg) }
+}
+
+pub fn Signature.binds_to(sig: Signature, assessment: AssessmentRef) -> bool {
+    sig.clinician.raw() >= 1 && sig.assessment_digest == assessment.digest && !Digest.is_zero(sig.attestation)
+}
+
+pub fn Signature.valid(sig: Signature) -> bool {
+    !Digest.is_zero(sig.attestation) && !Digest.is_zero(sig.assessment_digest) && sig.clinician.raw() >= 1
+}
+
+
+

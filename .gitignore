@@ -1,0 +1,13 @@
+.blood/
+.blood/store-main/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/orvexa
+/target/
+/web/dist/
+node_modules/

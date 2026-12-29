@@ -1,0 +1,243 @@
+namespace orvexa.knowledge
+
+// Knowledge retrieval and model-provider calls. Every outbound call goes through the
+// `orvexa.effects.HttpCall` service, which in production adapts to `http.Call` and in tests is
+// wired to `http.Call.Loopback` (no sockets, no database).
+//
+// Privacy: evidence sources receive only the specialty code, never patient free text or
+// identifiers. The model provider receives the de-identified clinical question.
+
+pub const MAX_ATTEMPTS: u64 = 3
+
+@derive(Eq, Copy, Show)
+pub struct SourceFailed { pub source: orvexa.domain.KnowledgeSource }
+
+@derive(Eq, Copy, Show)
+pub struct AttemptLog {
+    pub source: orvexa.domain.KnowledgeSource,
+    pub attempts: u64,
+    pub ok: bool,
+    pub backoff_ms: u64,
+}
+
+pub struct Evidence {
+    pub citations: Vec<orvexa.domain.Citation>,
+    pub failed: Vec<orvexa.domain.KnowledgeSource>,
+    pub attempts: Vec<AttemptLog>,
+}
+
+@derive(std.Json)
+pub struct CitationWire {
+    pub reference: str,
+    pub title: str,
+}
+
+@derive(std.Json)
+pub struct SourceReply {
+    pub items: Vec<CitationWire>,
+}
+
+@derive(std.Json)
+pub struct ModelRequest {
+    pub specialty: str,
+    pub agent: str,
+    pub complaint: str,
+    pub age_months: u64,
+    pub sex: str,
+}
+
+@derive(std.Json)
+pub struct ModelReply {
+    pub summary: str,
+    pub differential: Vec<str>,
+    pub plan: Vec<str>,
+}
+
+/// Exponential backoff with deterministic jitter. `attempt` is 1-based.
+pub fn backoff_ms(attempt: u64, jitter_seed: u64) -> u64 {
+    let shift = if attempt > 5 { 5 } else { attempt }
+    let base = 100 * (1 << shift)
+    let jitter = jitter_seed % 50
+    let total = base + jitter
+    if total > 2_000 { 2_000 } else { total }
+}
+
+pub fn evidence_base() -> str needs { orvexa.effects.Env } {
+    if orvexa.effects.Env.get(.KnowledgeBaseUrl) is .Some(v) {
+        if v.len() > 0 { return v }
+    }
+    "http://127.0.0.1:8090"
+}
+
+pub fn model_base() -> str needs { orvexa.effects.Env } {
+    if orvexa.effects.Env.get(.ModelBaseUrl) is .Some(v) {
+        if v.len() > 0 { return v }
+    }
+    "http://127.0.0.1:8090"
+}
+
+pub fn source_path(source: orvexa.domain.KnowledgeSource, specialty: orvexa.domain.Specialty) -> str {
+    match source {
+        .PubMed => "/pubmed?q=${orvexa.domain.Specialty.code(specialty)}"
+        .OpenFda => "/openfda?q=${orvexa.domain.Specialty.code(specialty)}"
+        .RxNorm => "/rxnorm?q=${orvexa.domain.Specialty.code(specialty)}"
+        .Model => "/model/synthesize"
+    }
+}
+
+fn log_for(code: orvexa.effects.LogCode, case_id: orvexa.domain.CaseId, agent: orvexa.domain.AgentId) needs { orvexa.effects.Log } {
+    orvexa.effects.Log.emit(orvexa.effects.LogEntry {
+        level: .Info,
+        code,
+        case_ref: .Some(case_id),
+        agent_ref: .Some(agent),
+    })
+}
+
+fn fetch_source(case_id: orvexa.domain.CaseId, agent: orvexa.domain.AgentId, source: orvexa.domain.KnowledgeSource, url: str, start_citation: u64) -> (Vec<orvexa.domain.Citation>, AttemptLog) needs { orvexa.effects.HttpCall, orvexa.effects.Clock, orvexa.effects.Rand, orvexa.effects.Log } fails { SourceFailed } {
+    let attempt: u64 = 1
+    let backoff_total: u64 = 0
+    loop {
+        log_for(.RetrievalAttempt, case_id, agent)
+        let req = orvexa.effects.ExternalRequest {
+            source,
+            verb: .Get,
+            url: url.clone(),
+            body: .None,
+            timeout_ms: 2_000,
+        }
+        let outcome: Option<Vec<orvexa.domain.Citation>> = try {
+            let resp = orvexa.effects.HttpCall.call(req)?
+            if resp.status >= 200 && resp.status < 300 {
+                let reply = std.json.decode<SourceReply>(resp.body)?
+                let out: Vec<orvexa.domain.Citation> = []
+                for i in 0..reply.items.len() {
+                    let item = reply.items[i]
+                    let cid = orvexa.domain.CitationId.from_raw(start_citation + i) ?? orvexa.domain.CitationId.first()
+                    out.push(orvexa.domain.Citation {
+                        id: cid,
+                        source,
+                        reference: item.reference.clone(),
+                        title: item.title.clone(),
+                    })
+                }
+                .Some(out)
+            } else {
+                .None
+            }
+        } catch {
+            _ => .None
+        }
+        if outcome is .Some(cits) {
+            let log = AttemptLog { source, attempts: attempt, ok: true, backoff_ms: backoff_total }
+            return (cits, log)
+        }
+        if attempt >= MAX_ATTEMPTS { fail SourceFailed { source } }
+        let wait = backoff_ms(attempt, orvexa.effects.Rand.next_u64())
+        backoff_total = backoff_total + wait
+        orvexa.effects.Clock.sleep_ms(wait)
+        attempt = attempt + 1
+    }
+    fail SourceFailed { source }
+}
+
+fn fetch_one(case_id: orvexa.domain.CaseId, agent: orvexa.domain.AgentId, source: orvexa.domain.KnowledgeSource, url: str, start_citation: u64) -> (Vec<orvexa.domain.Citation>, AttemptLog) needs { orvexa.effects.HttpCall, orvexa.effects.Clock, orvexa.effects.Rand, orvexa.effects.Log } {
+    try {
+        fetch_source(case_id, agent, source, url, start_citation)?
+    } catch {
+        SourceFailed { source: failed_source } => {
+            log_for(.RetrievalSourceFailed, case_id, agent)
+            let none: Vec<orvexa.domain.Citation> = []
+            (none, AttemptLog { source: failed_source, attempts: MAX_ATTEMPTS, ok: false, backoff_ms: 0 })
+        },
+    }
+}
+
+/// Retrieve citations from PubMed, openFDA and RxNorm. Partial and total failures degrade
+/// confidence and are reported in `failed`; citations are only ever built from real replies.
+pub fn retrieve(case_id: orvexa.domain.CaseId, agent: orvexa.domain.AgentId, specialty: orvexa.domain.Specialty) -> Evidence needs { orvexa.effects.HttpCall, orvexa.effects.Clock, orvexa.effects.Rand, orvexa.effects.Log, orvexa.effects.Env } {
+    let base = evidence_base()
+    let citations: Vec<orvexa.domain.Citation> = []
+    let failed: Vec<orvexa.domain.KnowledgeSource> = []
+    let attempts: Vec<AttemptLog> = []
+    let sources = orvexa.domain.KnowledgeSource.all_evidence()
+    for i in 0..sources.len() {
+        let source = sources[i]
+        let url = "${base}${source_path(source, specialty)}"
+        let (cits, log) = fetch_one(case_id, agent, source, url, citations.len() + 1)
+        if log.ok {
+            for j in 0..cits.len() { citations.push(cits[j].clone()) }
+        } else {
+            failed.push(source)
+        }
+        attempts.push(log)
+    }
+    Evidence { citations, failed, attempts }
+}
+
+/// Call the model provider for synthesis. Returns None on failure after retries; the caller
+/// then falls back to a deterministic, clearly-labelled template and records Model as failed.
+pub fn synthesize_with_model(case_id: orvexa.domain.CaseId, agent: orvexa.domain.AgentId, patient: orvexa.domain.Patient, complaint: str, specialty: orvexa.domain.Specialty) -> Option<ModelReply> needs { orvexa.effects.HttpCall, orvexa.effects.Clock, orvexa.effects.Rand, orvexa.effects.Log, orvexa.effects.Env } {
+    let url = "${model_base()}${source_path(.Model, specialty)}"
+    let sex_code = match patient.sex {
+        .Female => "female"
+        .Male => "male"
+        .Other => "other"
+        .Unknown => "unknown"
+    }
+    let age_raw: u64 = patient.age_months
+    let request = ModelRequest {
+        specialty: orvexa.domain.Specialty.code(specialty),
+        agent: orvexa.domain.Specialty.agent_label(specialty),
+        complaint: complaint.clone(),
+        age_months: age_raw,
+        sex: sex_code,
+    }
+    let body = std.json.encode(request)
+    let attempt: u64 = 1
+    loop {
+        log_for(.RetrievalAttempt, case_id, agent)
+        let req = orvexa.effects.ExternalRequest {
+            source: .Model,
+            verb: .Post,
+            url: url.clone(),
+            body: .Some(body.clone()),
+            timeout_ms: 5_000,
+        }
+        let outcome: Option<ModelReply> = try {
+            let resp = orvexa.effects.HttpCall.call(req)?
+            if resp.status >= 200 && resp.status < 300 {
+                let reply = std.json.decode<ModelReply>(resp.body)?
+                if reply.summary.len() > 0 { .Some(reply) } else { .None }
+            } else {
+                .None
+            }
+        } catch {
+            _ => .None
+        }
+        if outcome is .Some(reply) { return .Some(reply) }
+        if attempt >= MAX_ATTEMPTS {
+            log_for(.RetrievalSourceFailed, case_id, agent)
+            return .None
+        }
+        let wait = backoff_ms(attempt, orvexa.effects.Rand.next_u64())
+        orvexa.effects.Clock.sleep_ms(wait)
+        attempt = attempt + 1
+    }
+    .None
+}
+
+/// Confidence band is derived from evidence volume and source failures, never from prose.
+pub fn confidence_for(citation_count: u64, failed_count: u64) -> orvexa.domain.ConfidenceBand {
+    if failed_count == 0 && citation_count >= 3 {
+        .High
+    } else if failed_count <= 1 && citation_count >= 2 {
+        .Moderate
+    } else if citation_count >= 1 {
+        .Low
+    } else {
+        .Insufficient
+    }
+}
+
+

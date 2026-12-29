@@ -1,0 +1,80 @@
+namespace orvexa.agents
+
+// The five specialist agents and the deterministic triage router.
+// Agents are named by specialty and always labelled "<Specialty> agent"; never human names.
+// Routing is deterministic clinical triage rules (red flags first, then paediatric age band,
+// then specialty keywords, then Internal Medicine default). Model inference is only used for
+// synthesis and is always marked as such.
+
+pub struct AgentProfile {
+    pub specialty: orvexa.domain.Specialty,
+    pub agent: orvexa.domain.AgentId,
+    pub label: str,
+    pub focus: str,
+}
+
+pub fn profile(sp: orvexa.domain.Specialty) -> AgentProfile {
+    let id = orvexa.domain.Specialty.agent_id(sp) ?? orvexa.domain.AgentId.first()
+    AgentProfile {
+        specialty: sp,
+        agent: id,
+        label: orvexa.domain.Specialty.agent_label(sp),
+        focus: focus_of(sp),
+    }
+}
+
+pub fn focus_of(sp: orvexa.domain.Specialty) -> str {
+    match sp {
+        .InternalMedicine => "general adult medicine, chronic disease and undifferentiated symptoms"
+        .Cardiology => "chest pain, arrhythmia, heart failure and hypertension"
+        .Neurology => "seizure, headache, focal deficit and movement disorders"
+        .Paediatrics => "infants, children and adolescents, with weight-based caution"
+        .EmergencyMedicine => "red-flag presentations needing immediate clinician attention"
+    }
+}
+
+pub fn red_flags(sp: orvexa.domain.Specialty) -> Vec<str> {
+    match sp {
+        .InternalMedicine => ["sepsis criteria", "rapid deterioration", "haemodynamic instability"]
+        .Cardiology => ["crushing chest pain", "syncope with exertion", "new severe dyspnoea"]
+        .Neurology => ["sudden focal deficit", "first seizure", "thunderclap headache"]
+        .Paediatrics => ["infant fever under 3 months", "reduced consciousness", "dehydration"]
+        .EmergencyMedicine => ["airway compromise", "shock", "time-critical transfer"]
+    }
+}
+
+fn lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { b.push_byte(c + 32) } else { b.push_byte(c) }
+    }
+    std.bytes.Bytes.to_str_ascii(b) ?? ""
+}
+
+fn has_any(text: str, words: Vec<str>) -> bool {
+    for i in 0..words.len() {
+        if std.text.contains(text, words[i]) { return true }
+    }
+    false
+}
+
+const PAEDIATRIC_AGE_LIMIT_MONTHS: u64 = 216 // 18 years * 12 months
+
+/// Classify a case to exactly one specialty.
+pub fn route(patient: orvexa.domain.Patient, complaint: str) -> orvexa.domain.Specialty {
+    let text = lower_ascii(complaint)
+    let emergency: Vec<str> = ["crushing chest pain", "severe bleeding", "unconscious", "anaphylaxis", "sepsis", "overdose", "stroke", "cannot breathe", "trauma", "resuscitation"]
+    if has_any(text, emergency) { return .EmergencyMedicine }
+    if patient.age_months < PAEDIATRIC_AGE_LIMIT_MONTHS {
+        return .Paediatrics
+    }
+    let neuro: Vec<str> = ["seizure", "migraine", "headache", "numbness", "tremor", "dizziness", "memory loss", "focal weakness", "aphasia"]
+    if has_any(text, neuro) { return .Neurology }
+    let cardio: Vec<str> = ["palpitation", "arrhythmia", "heart", "angina", "hypertension", "murmur", "edema", "chest tightness", "syncope"]
+    if has_any(text, cardio) { return .Cardiology }
+    let internal: Vec<str> = ["fever", "diabetes", "infection", "cough", "fatigue", "anaemia", "anemia", "blood pressure", "thyroid", "abdominal pain"]
+    if has_any(text, internal) { return .InternalMedicine }
+    .InternalMedicine
+}
+

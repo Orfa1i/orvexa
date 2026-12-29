@@ -1,0 +1,410 @@
+namespace orvexa.pipeline
+
+// The diagnosis pipeline. Every state change goes through `orvexa.domain.apply`.
+// Every side effect goes through the `orvexa.effects` services, so the whole pipeline runs
+// offline with fakes provided. Every audit write consumes a linear `AuditTicket`.
+
+@derive(Eq, Show)
+pub enum PipelineError {
+    Storage { detail: str },
+    CaseNotFound,
+    MissingAssessment,
+    InvalidTransition,
+    NotSigner,
+    InvalidSlug,
+    InvalidApiKey,
+    DuplicateTenant,
+}
+
+pub fn PipelineError.code(e: PipelineError) -> str {
+    match e {
+        .Storage { .. } => "storage_error"
+        .CaseNotFound => "case_not_found"
+        .MissingAssessment => "missing_assessment"
+        .InvalidTransition => "invalid_transition"
+        .NotSigner => "not_signer"
+        .InvalidSlug => "invalid_slug"
+        .InvalidApiKey => "invalid_api_key"
+        .DuplicateTenant => "duplicate_tenant"
+    }
+}
+
+pub struct CaseIntake {
+    pub patient: orvexa.domain.Patient,
+    pub ordering_clinician: orvexa.domain.ClinicianId,
+    pub complaint: str,
+    pub vitals: orvexa.domain.Vitals,
+    pub idem_key: Option<orvexa.domain.IdempotencyKey>,
+}
+
+pub struct Submission {
+    pub record: orvexa.domain.CaseRecord,
+    pub replayed: bool,
+}
+
+// ---------------------------------------------------------------- DB ports (map DbError -> PipelineError)
+
+fn db_alloc() -> orvexa.domain.CaseId needs { orvexa.effects.Db } fails { PipelineError } {
+    try { orvexa.effects.Db.allocate_case_id()? } catch { e => fail PipelineError.Storage { detail: e.code.clone() } }
+}
+
+fn db_insert(scope: orvexa.store.TenantScope, record: orvexa.domain.CaseRecord) -> () needs { orvexa.effects.Db } fails { PipelineError } {
+    try { orvexa.effects.Db.insert_case(scope, record)? } catch { e => fail PipelineError.Storage { detail: e.code.clone() } }
+}
+
+fn db_update(scope: orvexa.store.TenantScope, record: orvexa.domain.CaseRecord) -> () needs { orvexa.effects.Db } fails { PipelineError } {
+    try { orvexa.effects.Db.update_case(scope, record)? } catch { e => fail PipelineError.Storage { detail: e.code.clone() } }
+}
+
+fn db_get(scope: orvexa.store.TenantScope, id: orvexa.domain.CaseId) -> Option<orvexa.domain.CaseRecord> needs { orvexa.effects.Db } fails { PipelineError } {
+    try { orvexa.effects.Db.get_case(scope, id)? } catch { e => fail PipelineError.Storage { detail: e.code.clone() } }
+}
+
+fn db_list(scope: orvexa.store.TenantScope) -> Vec<orvexa.domain.CaseRecord> needs { orvexa.effects.Db } fails { PipelineError } {
+    try { orvexa.effects.Db.list_cases(scope)? } catch { e => fail PipelineError.Storage { detail: e.code.clone() } }
+}
+
+fn db_find_idem(scope: orvexa.store.TenantScope, key: orvexa.domain.IdempotencyKey) -> Option<orvexa.domain.CaseId> needs { orvexa.effects.Db } fails { PipelineError } {
+    try { orvexa.effects.Db.find_idempotency(scope, key)? } catch { e => fail PipelineError.Storage { detail: e.code.clone() } }
+}
+
+fn db_remember_idem(scope: orvexa.store.TenantScope, key: orvexa.domain.IdempotencyKey, id: orvexa.domain.CaseId) -> () needs { orvexa.effects.Db } fails { PipelineError } {
+    try { orvexa.effects.Db.remember_idempotency(scope, key, id)? } catch { e => fail PipelineError.Storage { detail: e.code.clone() } }
+}
+
+// ---------------------------------------------------------------- transition + audit helpers
+
+fn transition(st: orvexa.domain.AssessmentState, action: orvexa.domain.AssessmentAction) -> orvexa.domain.AssessmentState fails { PipelineError } {
+    match (orvexa.domain.apply(st, action)) {
+        .Ok(next) => next,
+        .Err(.NotSigner) => fail PipelineError.NotSigner,
+        .Err(_) => fail PipelineError.InvalidTransition,
+    }
+}
+
+fn audit(tenant: orvexa.domain.TenantId, at: orvexa.domain.Timestamp, kind: orvexa.domain.AuditKind) needs { orvexa.effects.AuditSink } {
+    let _ = orvexa.effects.AuditSink.emit(move orvexa.audit.AuditTicket.open(tenant, at, kind))
+}
+
+fn log_event(code: orvexa.effects.LogCode, level: orvexa.effects.LogLevel, tenant: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId, agent: Option<orvexa.domain.AgentId>) needs { orvexa.effects.Log } {
+    orvexa.effects.Log.emit(orvexa.effects.LogEntry {
+        level,
+        code,
+        tenant_ref: .Some(tenant),
+        case_ref: .Some(case_id),
+        agent_ref: agent,
+    })
+}
+
+// ---------------------------------------------------------------- synthesis templates
+
+fn default_differential(sp: orvexa.domain.Specialty) -> Vec<str> {
+    match sp {
+        .InternalMedicine => ["undifferentiated febrile illness (to exclude)", "metabolic cause", "common infection"],
+        .Cardiology => ["acute coronary syndrome (to exclude)", "arrhythmia", "heart failure"],
+        .Neurology => ["first seizure (to exclude)", "primary headache disorder", "focal neurological lesion"],
+        .Paediatrics => ["self-limiting viral illness", "bacterial infection (to exclude)", "dehydration"],
+        .EmergencyMedicine => ["time-critical emergency (to exclude)", "resuscitation need", "transfer requirement"],
+    }
+}
+
+fn default_plan(sp: orvexa.domain.Specialty) -> Vec<str> {
+    match sp {
+        .InternalMedicine => ["repeat vitals", "targeted laboratory panel", "reassess after results"],
+        .Cardiology => ["12-lead ECG", "troponin if clinically indicated", "continuous cardiac monitoring"],
+        .Neurology => ["focused neurological examination", "urgent imaging if focal deficit", "safety-netting advice"],
+        .Paediatrics => ["weight-based dosing review", "hydration assessment", "age-appropriate observation"],
+        .EmergencyMedicine => ["immediate clinician assessment", "stabilise airway, breathing, circulation", "escalate to receiving team"],
+    }
+}
+
+fn fallback_summary(profile: orvexa.agents.AgentProfile, citation_count: u64, failed_count: u64) -> str {
+    if citation_count == 0 {
+        "${profile.label}: decision-support draft with no verified sources available (${failed_count} source(s) failed). Insufficient evidence. For clinician review only; not a diagnosis."
+    } else {
+        "${profile.label}: structured decision-support draft built from ${citation_count} verified citation(s), with ${failed_count} source(s) failed. For clinician review only; not a diagnosis."
+    }
+}
+
+// ---------------------------------------------------------------- intake
+
+pub fn submit_case(scope: orvexa.store.TenantScope, intake: CaseIntake) -> Submission needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log, orvexa.effects.HttpCall, orvexa.effects.Rand, orvexa.effects.Env } fails { PipelineError } {
+    let tenant = orvexa.store.TenantScope.tenant(scope)
+    if intake.idem_key is .Some(key) {
+        let existing = db_find_idem(scope, key.clone())?
+        if existing is .Some(case_id) {
+            let found = db_get(scope, case_id)?
+            if found is .Some(record) {
+                log_event(.IdempotentReplay, .Info, tenant, case_id, .None)
+                return Submission { record, replayed: true }
+            }
+        }
+    }
+    let id = db_alloc()?
+    let now = orvexa.effects.Clock.now()
+    let record = orvexa.domain.new_case(id, tenant, intake.patient, intake.ordering_clinician, intake.complaint.clone(), intake.vitals.clone(), now)
+    db_insert(scope, record.clone())?
+    if intake.idem_key is .Some(key) {
+        db_remember_idem(scope, key.clone(), id)?
+    }
+    let processed = run_pipeline(scope, record)?
+    Submission { record: processed, replayed: false }
+}
+
+/// Run a Draft case through routing, retrieval, synthesis and into clinician review.
+pub fn run_pipeline(scope: orvexa.store.TenantScope, original: orvexa.domain.CaseRecord) -> orvexa.domain.CaseRecord needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log, orvexa.effects.HttpCall, orvexa.effects.Rand, orvexa.effects.Env } fails { PipelineError } {
+    let tenant = orvexa.store.TenantScope.tenant(scope)
+    let cur = original.clone()
+    let at = orvexa.effects.Clock.now()
+
+    // Audit CaseOpened; a linear ticket is consumed on this line.
+    audit(tenant, at, .CaseOpened { case_id: cur.id })
+    log_event(.CaseAccepted, .Info, tenant, cur.id, .None)
+
+    // Route to exactly one specialist agent.
+    let specialty = orvexa.agents.route(cur.patient, cur.complaint)
+    let profile = orvexa.agents.profile(specialty)
+    let st = transition(cur.state, .Route { agent: profile.agent })?
+    audit(tenant, at, .Routed { case_id: cur.id, agent: profile.agent })
+    log_event(.CaseRouted, .Info, tenant, cur.id, .Some(profile.agent))
+
+    // Begin knowledge retrieval.
+    let st = transition(st, .BeginRetrieval)?
+    audit(tenant, at, .RetrievalStarted { case_id: cur.id })
+
+    // Retrieval and model synthesis (all through HttpCall with retries/backoff).
+    let evidence = orvexa.knowledge.retrieve(cur.id, profile.agent, specialty)
+    let model_reply = orvexa.knowledge.synthesize_with_model(cur.id, profile.agent, cur.patient, cur.complaint.clone(), specialty)
+
+    let citations = evidence.citations.clone()
+    let failed = evidence.failed.clone()
+    let summary = ""
+    let differential: Vec<str> = []
+    let plan: Vec<str> = []
+    let model_name = "deterministic-fallback"
+    if model_reply is .Some(reply) {
+        summary = reply.summary
+        differential = reply.differential
+        plan = reply.plan
+        model_name = "external-model"
+    } else {
+        failed.push(.Model)
+        summary = fallback_summary(profile, citations.len(), failed.len())
+        differential = default_differential(specialty)
+        plan = default_plan(specialty)
+    }
+    let confidence = orvexa.knowledge.confidence_for(citations.len(), failed.len())
+
+    let assessment_id = orvexa.domain.AssessmentId.from_raw(cur.id.raw()) ?? orvexa.domain.AssessmentId.first()
+    let assessment = orvexa.domain.Assessment {
+        id: assessment_id,
+        tenant,
+        case_id: cur.id,
+        agent: profile.agent,
+        specialty,
+        summary,
+        differential,
+        plan,
+        citations,
+        confidence,
+        sources_failed: failed,
+        model_name,
+    }
+    let aref = assessment.ref_of()
+
+    let st = transition(st, .CompleteRetrieval { assessment: aref })?
+    audit(tenant, at, .AssessmentSynthesized { case_id: cur.id, assessment: aref })
+    log_event(.AssessmentSynthesized, .Info, tenant, cur.id, .Some(profile.agent))
+
+    let st = transition(st, .OpenReview)?
+    audit(tenant, at, .ReviewOpened { case_id: cur.id })
+    log_event(.ReviewOpened, .Info, tenant, cur.id, .Some(profile.agent))
+
+    cur.state = st
+    cur.assessment = .Some(assessment)
+    cur.updated_at = orvexa.effects.Clock.now()
+    db_update(scope, cur.clone())?
+    cur
+}
+
+// ---------------------------------------------------------------- clinician review actions
+
+fn load(scope: orvexa.store.TenantScope, id: orvexa.domain.CaseId) -> orvexa.domain.CaseRecord needs { orvexa.effects.Db } fails { PipelineError } {
+    match (db_get(scope, id)?) {
+        .Some(rec) => rec.clone(),
+        .None => fail .CaseNotFound,
+    }
+}
+
+pub fn sign_case(scope: orvexa.store.TenantScope, id: orvexa.domain.CaseId, clinician: orvexa.domain.ClinicianId) -> orvexa.domain.CaseRecord needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log } fails { PipelineError } {
+    let tenant = orvexa.store.TenantScope.tenant(scope)
+    let cur = load(scope, id)?
+    let at = orvexa.effects.Clock.now()
+    let aref = match (orvexa.domain.AssessmentState.assessment_of(cur.state)) {
+        .Some(a) => a,
+        .None => fail .MissingAssessment,
+    }
+    let next = try {
+        transition(cur.state, .Sign { clinician, at })?
+    } catch {
+        e => { log_event(.PipelineFailed, .Warn, tenant, id, orvexa.domain.AssessmentState.agent(cur.state)); fail e }
+    }
+    audit(tenant, at, .Signed { case_id: id, clinician, assessment: aref })
+    log_event(.CaseSigned, .Info, tenant, id, orvexa.domain.AssessmentState.agent(cur.state))
+    cur.state = next
+    cur.updated_at = at
+    db_update(scope, cur.clone())?
+    cur
+}
+
+pub fn release_case(scope: orvexa.store.TenantScope, id: orvexa.domain.CaseId, clinician: orvexa.domain.ClinicianId) -> orvexa.domain.CaseRecord needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log } fails { PipelineError } {
+    let tenant = orvexa.store.TenantScope.tenant(scope)
+    let cur = load(scope, id)?
+    let at = orvexa.effects.Clock.now()
+    let next = try {
+        transition(cur.state, .Release { clinician })?
+    } catch {
+        e => { log_event(.PipelineFailed, .Warn, tenant, id, orvexa.domain.AssessmentState.agent(cur.state)); fail e }
+    }
+    audit(tenant, at, .Released { case_id: id, clinician })
+    log_event(.CaseReleased, .Info, tenant, id, orvexa.domain.AssessmentState.agent(cur.state))
+    cur.state = next
+    cur.updated_at = at
+    db_update(scope, cur.clone())?
+    cur
+}
+
+pub fn return_case(scope: orvexa.store.TenantScope, id: orvexa.domain.CaseId) -> orvexa.domain.CaseRecord needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log } fails { PipelineError } {
+    let tenant = orvexa.store.TenantScope.tenant(scope)
+    let cur = load(scope, id)?
+    let at = orvexa.effects.Clock.now()
+    let next = try {
+        transition(cur.state, .ReturnForRevision)?
+    } catch {
+        e => { log_event(.PipelineFailed, .Warn, tenant, id, orvexa.domain.AssessmentState.agent(cur.state)); fail e }
+    }
+    audit(tenant, at, .Returned { case_id: id })
+    log_event(.CaseReturned, .Info, tenant, id, orvexa.domain.AssessmentState.agent(cur.state))
+    cur.state = next
+    cur.updated_at = at
+    db_update(scope, cur.clone())?
+    cur
+}
+
+pub fn reject_case(scope: orvexa.store.TenantScope, id: orvexa.domain.CaseId, reason: orvexa.domain.RejectReason) -> orvexa.domain.CaseRecord needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log } fails { PipelineError } {
+    let tenant = orvexa.store.TenantScope.tenant(scope)
+    let cur = load(scope, id)?
+    let at = orvexa.effects.Clock.now()
+    let next = try {
+        transition(cur.state, .Reject { reason })?
+    } catch {
+        e => { log_event(.PipelineFailed, .Warn, tenant, id, orvexa.domain.AssessmentState.agent(cur.state)); fail e }
+    }
+    audit(tenant, at, .Rejected { case_id: id, reason })
+    log_event(.CaseRejected, .Info, tenant, id, orvexa.domain.AssessmentState.agent(cur.state))
+    cur.state = next
+    cur.updated_at = at
+    db_update(scope, cur.clone())?
+    cur
+}
+
+/// Clinician edit while a case is Returned: applies the edit, then returns it to review.
+pub fn revise_case(scope: orvexa.store.TenantScope, id: orvexa.domain.CaseId, new_summary: str) -> orvexa.domain.CaseRecord needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log } fails { PipelineError } {
+    let tenant = orvexa.store.TenantScope.tenant(scope)
+    let cur = load(scope, id)?
+    let at = orvexa.effects.Clock.now()
+    let draft = match (cur.assessment.clone()) {
+        .Some(a) => a,
+        .None => fail .MissingAssessment,
+    }
+    draft.summary = new_summary.clone()
+    let new_ref = draft.ref_of()
+    let st = transition(cur.state, .Revise { assessment: new_ref })?
+    audit(tenant, at, .AssessmentSynthesized { case_id: id, assessment: new_ref })
+    let st = transition(st, .OpenReview)?
+    audit(tenant, at, .ReviewOpened { case_id: id })
+    cur.state = st
+    cur.assessment = .Some(draft)
+    cur.updated_at = at
+    db_update(scope, cur.clone())?
+    cur
+}
+
+// ---------------------------------------------------------------- queries
+
+pub fn page_cases(scope: orvexa.store.TenantScope, page: orvexa.domain.PageRequest) -> orvexa.domain.PageResult needs { orvexa.effects.Db } fails { PipelineError } {
+    let unsorted = db_list(scope)?
+    // Order by ascending case id (selection sort: stable and dependency-free).
+    let all: Vec<orvexa.domain.CaseRecord> = []
+    let used: Vec<bool> = []
+    for i in 0..unsorted.len() { used.push(false) }
+    for k in 0..unsorted.len() {
+        let best: u64 = 0
+        let have: bool = false
+        for i in 0..unsorted.len() {
+            if !used[i] {
+                if !have || unsorted[i].id.raw() < unsorted[best].id.raw() {
+                    best = i
+                    have = true
+                }
+            }
+        }
+        if have {
+            used[best] = true
+            all.push(unsorted[best].clone())
+        }
+    }
+    let limit = orvexa.domain.PageSize.raw(page.limit)
+    let out: Vec<orvexa.domain.CaseRecord> = []
+    let next: Option<orvexa.domain.CaseId> = .None
+    for i in 0..all.len() {
+        let rec = all[i].clone()
+        // `after` is the inclusive cursor returned as `next` by the previous page.
+        let after_ok = match page.after {
+            .Some(a) => rec.id.raw() >= a.raw(),
+            .None => true,
+        }
+        if after_ok {
+            if out.len() < limit {
+                out.push(rec)
+            } else {
+                next = .Some(rec.id)
+                break
+            }
+        }
+    }
+    let total: u64 = all.len()
+    orvexa.domain.PageResult { cases: out, next, total }
+}
+
+// ---------------------------------------------------------------- tenant provisioning
+
+pub fn provision_tenant(slug: str, display_name: str, api_key: str, at: orvexa.domain.Timestamp) -> orvexa.domain.TenantRecord needs { orvexa.effects.Db, orvexa.effects.Log } fails { PipelineError } {
+    let parsed_slug = match (orvexa.domain.TenantSlug.parse(slug)) {
+        .Some(s) => s,
+        .None => fail .InvalidSlug,
+    }
+    let parsed_key = match (orvexa.domain.ApiKey.parse(api_key)) {
+        .Some(k) => k,
+        .None => fail .InvalidApiKey,
+    }
+    let existing = try { orvexa.effects.Db.tenant_by_slug(parsed_slug.clone())? } catch { e => fail PipelineError.Storage { detail: e.code.clone() } }
+    if existing is .Some(_) { fail .DuplicateTenant }
+    let tenants = try { orvexa.effects.Db.list_tenants()? } catch { e => fail PipelineError.Storage { detail: e.code.clone() } }
+    let id = orvexa.domain.TenantId.from_raw(tenants.len() + 1) ?? orvexa.domain.TenantId.first()
+    let record = orvexa.domain.TenantRecord {
+        id,
+        slug: parsed_slug,
+        display_name: display_name.clone(),
+        key_digest: orvexa.domain.digest_text(orvexa.domain.ApiKey.text(parsed_key)),
+        created_at: at,
+    }
+    try { orvexa.effects.Db.insert_tenant(record.clone())? } catch { e => fail PipelineError.Storage { detail: e.code.clone() } }
+    orvexa.effects.Log.emit(orvexa.effects.LogEntry {
+        level: .Info,
+        code: .TenantProvisioned,
+        tenant_ref: .Some(id),
+    })
+    record
+}
+

@@ -1,0 +1,413 @@
+namespace orvexa.tests.pipeline
+
+// Offline pipeline tests. Zero network, zero database:
+//   - all outbound HTTP goes through `HttpCall.ViaCall` on top of `http.Call.Loopback`
+//     against a scripted in-process `http.App` mock;
+//   - storage is `Db.Memory`, clock/rand/log/env/audit are deterministic memory layers.
+//
+// The mock fails openFDA permanently, fails RxNorm twice before succeeding, and fails the
+// model once before succeeding, so both the retry path and the partial-failure degradation
+// path are exercised for real.
+
+@derive(Eq, Show)
+pub struct MockState {
+    pub pubmed: u64,
+    pub openfda: u64,
+    pub rxnorm: u64,
+    pub model: u64,
+}
+
+fn mock_state_new() -> MockState {
+    MockState { pubmed: 0, openfda: 0, rxnorm: 0, model: 0 }
+}
+
+fn mock_state_mutex() -> std.sync.Mutex<MockState> {
+    std.sync.Mutex.new<MockState>(mock_state_new())
+}
+
+fn bump_pubmed(mut st: MockState) -> u64 { st.pubmed += 1; st.pubmed }
+fn bump_openfda(mut st: MockState) -> u64 { st.openfda += 1; st.openfda }
+fn bump_rxnorm(mut st: MockState) -> u64 { st.rxnorm += 1; st.rxnorm }
+fn bump_model(mut st: MockState) -> u64 { st.model += 1; st.model }
+
+pub fn pubmed_items() -> Vec<orvexa.knowledge.CitationWire> {
+    [
+        orvexa.knowledge.CitationWire { reference: "PMID:12345001", title: "Antiplatelet therapy overview" },
+        orvexa.knowledge.CitationWire { reference: "PMID:12345002", title: "Acute coronary syndrome triage" },
+    ]
+}
+
+pub fn rxnorm_items() -> Vec<orvexa.knowledge.CitationWire> {
+    [
+        orvexa.knowledge.CitationWire { reference: "RxCUI:860975", title: "Metformin 500 MG Oral Tablet" },
+    ]
+}
+
+pub fn model_reply() -> orvexa.knowledge.ModelReply {
+    orvexa.knowledge.ModelReply {
+        summary: "Draft impression for clinician review.",
+        differential: ["acute coronary syndrome (to exclude)", "arrhythmia"],
+        plan: ["12-lead ECG", "troponin if clinically indicated"],
+    }
+}
+
+layer MockKnowledgeApp: http.App {
+    let state: std.sync.Mutex<MockState> = mock_state_mutex()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/pubmed", 1u32)?
+        b.add(http.Method.Get, "/openfda", 2u32)?
+        b.add(http.Method.Get, "/rxnorm", 3u32)?
+        b.add(http.Method.Post, "/model/synthesize", 4u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid: u32 = req.route_id()
+        match rid {
+            1u32 => {
+                let _n = state.with { mut st => bump_pubmed(mut st) }
+                http.Response.json(200u16, orvexa.knowledge.SourceReply { items: pubmed_items() })
+            },
+            2u32 => {
+                let _n = state.with { mut st => bump_openfda(mut st) }
+                http.Response.error_json(503u16, "unavailable", "temporarily unavailable")
+            },
+            3u32 => {
+                let call = state.with { mut st => bump_rxnorm(mut st) }
+                if call <= 2 {
+                    http.Response.error_json(503u16, "unavailable", "temporarily unavailable")
+                } else {
+                    http.Response.json(200u16, orvexa.knowledge.SourceReply { items: rxnorm_items() })
+                }
+            },
+            4u32 => {
+                let call = state.with { mut st => bump_model(mut st) }
+                if call <= 1 {
+                    http.Response.error_json(503u16, "unavailable", "temporarily unavailable")
+                } else {
+                    http.Response.json(200u16, model_reply())
+                }
+            },
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- fixtures
+
+pub fn ts() -> orvexa.domain.Timestamp {
+    orvexa.domain.Timestamp(1_700_000_000)
+}
+
+pub fn patient(age_months: u64, sex: orvexa.domain.Sex) -> orvexa.domain.Patient {
+    orvexa.domain.Patient.from_raw(101, age_months, sex) ?? orvexa.domain.Patient {
+        id: orvexa.domain.PatientId.first(),
+        age_months: orvexa.domain.AgeMonths(0),
+        sex: .Unknown,
+    }
+}
+
+pub fn vitals() -> orvexa.domain.Vitals {
+    orvexa.domain.Vitals.checked(88, 130, 82, 372, 18, 96) ?? orvexa.domain.Vitals.empty()
+}
+
+pub fn signer() -> orvexa.domain.ClinicianId {
+    orvexa.domain.ClinicianId.from_raw(10) ?? orvexa.domain.ClinicianId.first()
+}
+
+pub fn other_clinician() -> orvexa.domain.ClinicianId {
+    orvexa.domain.ClinicianId.from_raw(11) ?? orvexa.domain.ClinicianId.first()
+}
+
+pub fn intake(complaint: str, idem: Option<orvexa.domain.IdempotencyKey>) -> orvexa.pipeline.CaseIntake {
+    orvexa.pipeline.CaseIntake {
+        patient: patient(480, .Female),
+        ordering_clinician: signer(),
+        complaint: complaint.clone(),
+        vitals: vitals(),
+        idem_key: idem.clone(),
+    }
+}
+
+pub fn emergency_agent() -> orvexa.domain.AgentId {
+    orvexa.domain.Specialty.agent_id(.EmergencyMedicine) ?? orvexa.domain.AgentId.first()
+}
+
+// ---------------------------------------------------------------- routing (pure, no services)
+
+test "triage routes each presentation to exactly one specialty agent" {
+    let adult = patient(480, .Male)
+    let child = patient(24, .Female)
+    assert orvexa.agents.route(adult, "crushing chest pain") == .EmergencyMedicine
+    assert orvexa.agents.route(adult, "palpitations with chest tightness") == .Cardiology
+    assert orvexa.agents.route(adult, "recurrent seizure") == .Neurology
+    assert orvexa.agents.route(adult, "fever and fatigue") == .InternalMedicine
+    assert orvexa.agents.route(child, "fever and cough") == .Paediatrics
+    assert orvexa.agents.profile(.Cardiology).label == "Cardiology agent"
+    assert orvexa.agents.profile(.Neurology).label == "Neurology agent"
+    assert orvexa.agents.profile(.Paediatrics).label == "Paediatrics agent"
+    assert orvexa.agents.profile(.EmergencyMedicine).label == "Emergency Medicine agent"
+    assert orvexa.agents.profile(.InternalMedicine).label == "Internal Medicine agent"
+}
+
+// ---------------------------------------------------------------- knowledge retrieval + retries
+
+test "retrieval retries with backoff, degrades on partial failure, and retries model synthesis" {
+    provide {
+        MockKnowledgeApp,
+        http.Call.Loopback,
+        orvexa.effects.HttpCall.ViaCall,
+        orvexa.effects.Clock.Fixed(ts()),
+        orvexa.effects.Rand.Fixed(7u64),
+        orvexa.effects.Log.Memory,
+        orvexa.effects.Env.Empty,
+    } {
+        let case_id = orvexa.domain.CaseId.first()
+        let agent = orvexa.domain.AgentId.first()
+        let ev = orvexa.knowledge.retrieve(case_id, agent, .Cardiology)
+        assert ev.citations.len() == 3
+        assert ev.failed.len() == 1
+        assert ev.failed[0] == .OpenFda
+        assert ev.attempts.len() == 3
+        // PubMed succeeds first attempt.
+        assert ev.attempts[0].ok && ev.attempts[0].attempts == 1
+        // openFDA exhausts all retry attempts and is reported failed.
+        assert !ev.attempts[1].ok && ev.attempts[1].attempts == orvexa.knowledge.MAX_ATTEMPTS
+        // RxNorm fails twice then succeeds on attempt 3, with accumulated backoff.
+        assert ev.attempts[2].ok && ev.attempts[2].attempts == 3 && ev.attempts[2].backoff_ms > 0
+        // Citations carry the real references from the mock, numbered sequentially.
+        assert ev.citations[0].reference == "PMID:12345001"
+        assert ev.citations[2].reference == "RxCUI:860975"
+        assert ev.citations[0].id.raw() == 1
+        assert ev.citations[2].id.raw() == 3
+        // Partial failure degrades confidence: 3 citations, 1 failed source -> Moderate.
+        assert orvexa.knowledge.confidence_for(ev.citations.len(), ev.failed.len()) == .Moderate
+        assert orvexa.knowledge.confidence_for(0, 4) == .Insufficient
+        // Model synthesis fails once, retries, then returns the scripted reply.
+        let reply = orvexa.knowledge.synthesize_with_model(case_id, agent, patient(480, .Female), "chest tightness on exertion", .Cardiology)
+        if reply is .Some(r) {
+            assert r.summary == "Draft impression for clinician review."
+            assert r.differential.len() == 2
+            assert r.plan.len() == 2
+        } else { assert false }
+        // Logs are structured and PHI-free by type: only enum codes and opaque ids.
+        let logs = orvexa.effects.Log.recorded()
+        assert logs.len() > 3
+    }
+}
+
+// ---------------------------------------------------------------- full pipeline
+
+test "pipeline: submission runs routing, retrieval, synthesis and opens clinician review offline" {
+    provide {
+        MockKnowledgeApp,
+        http.Call.Loopback,
+        orvexa.effects.HttpCall.ViaCall,
+        orvexa.effects.Db.Memory,
+        orvexa.effects.Clock.Fixed(ts()),
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Memory,
+        orvexa.effects.Rand.Fixed(7u64),
+        orvexa.effects.Env.Empty,
+    } {
+        let tenant = orvexa.pipeline.provision_tenant("clinic-a", "Clinic A", "tenant-key-0123456789", ts())?
+        let scope = orvexa.store.TenantScope.of_verified(tenant.id)
+        let key = orvexa.domain.IdempotencyKey.parse("idem-key-0001").get()?
+        let sub = orvexa.pipeline.submit_case(scope, intake("crushing chest pain", .Some(key)))?
+        assert !sub.replayed
+        let rec = sub.record
+        assert orvexa.domain.AssessmentState.phase(rec.state) == .InReview
+        assert orvexa.domain.AssessmentState.agent(rec.state) == .Some(emergency_agent())
+        assert orvexa.domain.AssessmentState.is_well_formed(rec.state)
+        if rec.assessment is .Some(a) {
+            assert a.specialty == .EmergencyMedicine
+            assert a.summary == "Draft impression for clinician review."
+            assert a.citations.len() == 3
+            assert a.sources_failed.len() == 1
+            assert a.confidence == .Moderate
+            assert a.model_name == "external-model"
+            assert a.citations[0].reference == "PMID:12345001"
+        }
+        // Audit: CaseOpened, Routed, RetrievalStarted, AssessmentSynthesized, ReviewOpened.
+        let entries = orvexa.effects.AuditSink.entries(tenant.id)
+        assert entries.len() == 5
+        assert orvexa.effects.AuditSink.verify(tenant.id)
+        assert entries[0].seq.raw() == 1
+        assert entries[4].seq.raw() == 5
+        // Idempotent replay returns the same case and does not create a second one.
+        let key2 = orvexa.domain.IdempotencyKey.parse("idem-key-0001").get()?
+        let sub2 = orvexa.pipeline.submit_case(scope, intake("crushing chest pain", .Some(key2)))?
+        assert sub2.replayed
+        assert sub2.record.id == rec.id
+        assert orvexa.effects.Db.count_cases(scope)? == 1
+        // Logs exist and carry no free-text fields (LogEntry has only enum codes and ids).
+        let logs = orvexa.effects.Log.recorded()
+        assert logs.len() > 0
+    }
+}
+
+test "clinician airlock: only the signer releases, signed is immutable, unsigned release is refused" {
+    provide {
+        MockKnowledgeApp,
+        http.Call.Loopback,
+        orvexa.effects.HttpCall.ViaCall,
+        orvexa.effects.Db.Memory,
+        orvexa.effects.Clock.Fixed(ts()),
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Memory,
+        orvexa.effects.Rand.Fixed(7u64),
+        orvexa.effects.Env.Empty,
+    } {
+        let tenant = orvexa.pipeline.provision_tenant("clinic-a", "Clinic A", "tenant-key-0123456789", ts())?
+        let scope = orvexa.store.TenantScope.of_verified(tenant.id)
+        let sub = orvexa.pipeline.submit_case(scope, intake("palpitations with chest tightness", .None))?
+        let cid = sub.record.id
+        // Release before signature is refused.
+        let early_refused: bool = try {
+            let _ = orvexa.pipeline.release_case(scope, cid, signer())?
+            false
+        } catch { _ => true }
+        assert early_refused
+        // Sign, then prove the signed assessment is immutable to return/revise/reject.
+        let signed = orvexa.pipeline.sign_case(scope, cid, signer())?
+        assert orvexa.domain.AssessmentState.phase(signed.state) == .Signed
+        assert orvexa.domain.AssessmentState.signature_of(signed.state) is .Some(_)
+        let return_refused: bool = try {
+            let _ = orvexa.pipeline.return_case(scope, cid)?
+            false
+        } catch { _ => true }
+        assert return_refused
+        let reject_refused: bool = try {
+            let _ = orvexa.pipeline.reject_case(scope, cid, .UnsafeRecommendation)?
+            false
+        } catch { _ => true }
+        assert reject_refused
+        // A different clinician cannot release.
+        let wrong_signer: bool = try {
+            let _ = orvexa.pipeline.release_case(scope, cid, other_clinician())?
+            false
+        } catch { e => e == .NotSigner }
+        assert wrong_signer
+        // The signer releases; audit chain remains valid across 7 events.
+        let released = orvexa.pipeline.release_case(scope, cid, signer())?
+        assert orvexa.domain.AssessmentState.is_released(released.state)
+        assert orvexa.domain.AssessmentState.is_well_formed(released.state)
+        assert orvexa.effects.AuditSink.entries(tenant.id).len() == 7
+        assert orvexa.effects.AuditSink.verify(tenant.id)
+        // Released is terminal.
+        let after_release: bool = try {
+            let _ = orvexa.pipeline.release_case(scope, cid, signer())?
+            false
+        } catch { _ => true }
+        assert after_release
+    }
+}
+
+test "revision loop enforces the revision limit and returns to review on edit" {
+    provide {
+        MockKnowledgeApp,
+        http.Call.Loopback,
+        orvexa.effects.HttpCall.ViaCall,
+        orvexa.effects.Db.Memory,
+        orvexa.effects.Clock.Fixed(ts()),
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Memory,
+        orvexa.effects.Rand.Fixed(7u64),
+        orvexa.effects.Env.Empty,
+    } {
+        let tenant = orvexa.pipeline.provision_tenant("clinic-a", "Clinic A", "tenant-key-0123456789", ts())?
+        let scope = orvexa.store.TenantScope.of_verified(tenant.id)
+        let sub = orvexa.pipeline.submit_case(scope, intake("fever and fatigue", .None))?
+        let cid = sub.record.id
+        let returned = orvexa.pipeline.return_case(scope, cid)?
+        assert orvexa.domain.AssessmentState.phase(returned.state) == .Returned
+        // First revision: revision 1, back InReview with clinician-edited summary.
+        let rev1 = orvexa.pipeline.revise_case(scope, cid, "Clinician-edited draft summary.")?
+        assert orvexa.domain.AssessmentState.phase(rev1.state) == .InReview
+        assert orvexa.domain.AssessmentState.revision_of(rev1.state) == 1
+        if rev1.assessment is .Some(a) { assert a.summary == "Clinician-edited draft summary." } else { assert false }
+        // Second revision reaches the limit (MAX_REVISIONS = 2).
+        let _ = orvexa.pipeline.return_case(scope, cid)?
+        let rev2 = orvexa.pipeline.revise_case(scope, cid, "Second clinician-edited draft.")?
+        assert orvexa.domain.AssessmentState.revision_of(rev2.state) == 2
+        // A third revision is refused; the case stays Returned.
+        let _ = orvexa.pipeline.return_case(scope, cid)?
+        let over_limit: bool = try {
+            let _ = orvexa.pipeline.revise_case(scope, cid, "Third revision must be refused.")?
+            false
+        } catch { _ => true }
+        assert over_limit
+        let remained = orvexa.effects.Db.get_case(scope, cid)?
+        if remained is .Some(r) {
+            assert orvexa.domain.AssessmentState.phase(r.state) == .Returned
+        } else { assert false }
+        assert orvexa.effects.AuditSink.verify(tenant.id)
+    }
+}
+
+test "tenant isolation: cases are invisible across scopes and pagination is ordered" {
+    provide {
+        MockKnowledgeApp,
+        http.Call.Loopback,
+        orvexa.effects.HttpCall.ViaCall,
+        orvexa.effects.Db.Memory,
+        orvexa.effects.Clock.Fixed(ts()),
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Memory,
+        orvexa.effects.Rand.Fixed(7u64),
+        orvexa.effects.Env.Empty,
+    } {
+        let ta = orvexa.pipeline.provision_tenant("clinic-a", "Clinic A", "tenant-key-0123456789", ts())?
+        let tb = orvexa.pipeline.provision_tenant("clinic-b", "Clinic B", "tenant-key-9876543210", ts())?
+        let scope_a = orvexa.store.TenantScope.of_verified(ta.id)
+        let scope_b = orvexa.store.TenantScope.of_verified(tb.id)
+        // Duplicate slug with a different key is refused.
+        let dup: bool = try {
+            let _ = orvexa.pipeline.provision_tenant("clinic-a", "Clinic Again", "tenant-key-5555555555", ts())?
+            false
+        } catch { e => e == .DuplicateTenant }
+        assert dup
+        // Bad slug / bad key are validated.
+        let bad_slug: bool = try {
+            let _ = orvexa.pipeline.provision_tenant("Bad Slug", "Nope", "tenant-key-0123456789", ts())?
+            false
+        } catch { e => e == .InvalidSlug }
+        assert bad_slug
+        let bad_key: bool = try {
+            let _ = orvexa.pipeline.provision_tenant("clinic-c", "Nope", "short", ts())?
+            false
+        } catch { e => e == .InvalidApiKey }
+        assert bad_key
+        // Two cases in tenant A, none visible from tenant B.
+        let s1 = orvexa.pipeline.submit_case(scope_a, intake("fever and fatigue", .None))?
+        let s2 = orvexa.pipeline.submit_case(scope_a, intake("recurrent seizure", .None))?
+        assert s1.record.id.raw() < s2.record.id.raw()
+        assert orvexa.effects.Db.count_cases(scope_b)? == 0
+        assert orvexa.effects.Db.get_case(scope_b, s1.record.id)? is .None
+        assert orvexa.effects.Db.list_cases(scope_b)?.len() == 0
+        // Cross-tenant write is refused by the Db tenant-mismatch guard.
+        let cross: bool = try {
+            orvexa.pipeline.sign_case(scope_b, s1.record.id, signer())?
+            false
+        } catch { e => e == .CaseNotFound }
+        assert cross
+        // Pagination: page size 1 returns first case and cursor to second.
+        let request = orvexa.domain.PageRequest { limit: orvexa.domain.PageSize.parse(1).get()?, after: .None }
+        let page1 = orvexa.pipeline.page_cases(scope_a, request)?
+        assert page1.cases.len() == 1
+        assert page1.total == 2
+        assert page1.next == .Some(s2.record.id)
+        let request2 = orvexa.domain.PageRequest { limit: orvexa.domain.PageSize.parse(1).get()?, after: page1.next }
+        let page2 = orvexa.pipeline.page_cases(scope_a, request2)?
+        assert page2.cases.len() == 1
+        assert page2.cases[0].id == s2.record.id
+        assert page2.next is .None
+        // Audit chains are per-tenant and independently verifiable.
+        assert orvexa.effects.AuditSink.verify(ta.id)
+        assert orvexa.effects.AuditSink.verify(tb.id)
+        assert orvexa.effects.AuditSink.entries(tb.id).len() == 0
+    }
+}
+
+
+

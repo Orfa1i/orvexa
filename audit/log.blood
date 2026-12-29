@@ -1,0 +1,139 @@
+namespace orvexa.audit
+
+// Append-only, hash-chained audit log. Pure data and a `linear` entry ticket.
+//
+// `AuditTicket` is the first of Orvexa's three linear types (the others are DB transactions
+// and pipeline tickets). Creating one is the only way to write an audit entry, and the
+// compiler refuses to let a ticket fall out of scope without being consumed by
+// `AuditSink.emit` or `AuditSink.discard`. An audit entry therefore cannot be silently
+// dropped on an error path: the error path must still decide to emit or explicitly discard.
+
+@derive(Eq, Hash, Copy, Show)
+pub struct AuditEntry {
+    pub seq: orvexa.domain.AuditSeq,
+    pub tenant: orvexa.domain.TenantId,
+    pub at: orvexa.domain.Timestamp,
+    pub kind: orvexa.domain.AuditKind,
+    pub prev: orvexa.domain.Digest,
+    pub hash: orvexa.domain.Digest,
+}
+
+/// A pending audit entry. `linear`: must be consumed exactly once.
+pub linear struct AuditTicket {
+    tenant: orvexa.domain.TenantId,
+    at: orvexa.domain.Timestamp,
+    kind: orvexa.domain.AuditKind,
+}
+
+pub fn AuditTicket.open(tenant: orvexa.domain.TenantId, at: orvexa.domain.Timestamp, kind: orvexa.domain.AuditKind) -> AuditTicket {
+    AuditTicket { tenant, at, kind }
+}
+
+pub fn AuditTicket.tenant(t: AuditTicket) -> orvexa.domain.TenantId { t.tenant }
+pub fn AuditTicket.kind(t: AuditTicket) -> orvexa.domain.AuditKind { t.kind }
+pub fn AuditTicket.at(t: AuditTicket) -> orvexa.domain.Timestamp { t.at }
+
+/// Per-tenant hash chain, in append order. The empty log has a zero head and next seq 1.
+pub struct AuditLog {
+    tenant: orvexa.domain.TenantId,
+    entries: Vec<AuditEntry>,
+    head: orvexa.domain.Digest,
+}
+
+pub fn AuditLog.empty(tenant: orvexa.domain.TenantId) -> AuditLog {
+    AuditLog { tenant, entries: [], head: orvexa.domain.Digest.zero() }
+}
+
+pub fn AuditLog.head(log: AuditLog) -> orvexa.domain.Digest { log.head }
+
+pub fn AuditLog.len(log: AuditLog) -> u64 { log.entries.len() }
+
+pub fn AuditLog.entries(log: AuditLog) -> Vec<AuditEntry> { log.entries.clone() }
+
+pub fn AuditLog.last(log: AuditLog) -> Option<AuditEntry> {
+    if log.entries.len() == 0 { .None } else { .Some(log.entries[log.entries.len() - 1]) }
+}
+
+/// Append one entry. The sequence number and previous hash are derived, never caller-supplied.
+pub fn AuditLog.append(mut log: AuditLog, move ticket: AuditTicket) -> AuditEntry {
+    let AuditTicket { tenant, at, kind } = move ticket
+    let seq_raw: u64 = log.entries.len() + 1
+    let seq = orvexa.domain.AuditSeq.from_raw(seq_raw) ?? orvexa.domain.AuditSeq.first()
+    let hash = orvexa.domain.audit_link(log.head, tenant, seq, at, kind)
+    let entry = AuditEntry { seq, tenant, at, kind, prev: log.head, hash }
+    log.entries.push(entry.clone())
+    log.head = hash
+    entry
+}
+
+/// Deliberate, recorded rejection of a ticket (used when a caller takes responsibility for
+/// not writing an entry). Still consumes the ticket so it cannot leak.
+pub fn AuditTicket.discard(move t: AuditTicket) {
+    let AuditTicket { tenant: _, at: _, kind: _ } = move t
+}
+
+/// Rebuild a log view from already-chained entries (used by external sinks).
+pub fn AuditLog.from_entries(tenant: orvexa.domain.TenantId, move entries: Vec<AuditEntry>) -> AuditLog {
+    let head = orvexa.domain.Digest.zero()
+    if entries.len() > 0 { head = entries[entries.len() - 1].hash }
+    AuditLog { tenant, entries, head }
+}
+
+/// Recompute the chain from scratch and compare every link.
+pub fn AuditLog.verify_chain(log: AuditLog) -> bool {
+    let head = orvexa.domain.Digest.zero()
+    let expected_seq: u64 = 1
+    for i in 0..log.entries.len() {
+        let e = log.entries[i]
+        if e.tenant != log.tenant { return false }
+        if e.seq.raw() != expected_seq { return false }
+        if e.prev != head { return false }
+        let want = orvexa.domain.audit_link(head, e.tenant, e.seq, e.at, e.kind)
+        if want != e.hash { return false }
+        head = e.hash
+        expected_seq = expected_seq + 1
+    }
+    head == log.head
+}
+
+/// True when `older` is an exact prefix of `newer` for the same tenant (append-only check).
+pub fn AuditLog.is_prefix(older: AuditLog, newer: AuditLog) -> bool {
+    if older.tenant != newer.tenant { return false }
+    if older.entries.len() > newer.entries.len() { return false }
+    for i in 0..older.entries.len() {
+        if older.entries[i] != newer.entries[i] { return false }
+    }
+    true
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

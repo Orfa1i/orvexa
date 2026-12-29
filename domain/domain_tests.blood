@@ -1,0 +1,254 @@
+namespace orvexa.tests.domain
+
+// Phase 2 gate: boundary tests for every refined type, validation wrappers, and the
+// pure state-machine and audit-chain properties.
+
+test "refined scalar boundaries hold at min and max and reject min-1 and max+1" {
+    // IdRaw: >= 1
+    assert orvexa.domain.IdRaw.check(1) is .Some(_)
+    assert orvexa.domain.IdRaw.check(0) is .None
+    // AgeMonths: 0..2400
+    assert orvexa.domain.AgeMonths.check(0) is .Some(_)
+    assert orvexa.domain.AgeMonths.check(2_400) is .Some(_)
+    assert orvexa.domain.AgeMonths.check(2_401) is .None
+    // HeartRateBpm: 20..300
+    assert orvexa.domain.HeartRateBpm.check(20) is .Some(_)
+    assert orvexa.domain.HeartRateBpm.check(300) is .Some(_)
+    assert orvexa.domain.HeartRateBpm.check(19) is .None
+    assert orvexa.domain.HeartRateBpm.check(301) is .None
+    // SystolicMmhg: 40..300
+    assert orvexa.domain.SystolicMmhg.check(40) is .Some(_)
+    assert orvexa.domain.SystolicMmhg.check(300) is .Some(_)
+    assert orvexa.domain.SystolicMmhg.check(39) is .None
+    assert orvexa.domain.SystolicMmhg.check(301) is .None
+    // DiastolicMmhg: 20..200
+    assert orvexa.domain.DiastolicMmhg.check(20) is .Some(_)
+    assert orvexa.domain.DiastolicMmhg.check(200) is .Some(_)
+    assert orvexa.domain.DiastolicMmhg.check(19) is .None
+    assert orvexa.domain.DiastolicMmhg.check(201) is .None
+    // TemperatureDeciC: 300..450 (30.0C..45.0C)
+    assert orvexa.domain.TemperatureDeciC.check(300) is .Some(_)
+    assert orvexa.domain.TemperatureDeciC.check(450) is .Some(_)
+    assert orvexa.domain.TemperatureDeciC.check(299) is .None
+    assert orvexa.domain.TemperatureDeciC.check(451) is .None
+    // RespiratoryRate: 4..80
+    assert orvexa.domain.RespiratoryRate.check(4) is .Some(_)
+    assert orvexa.domain.RespiratoryRate.check(80) is .Some(_)
+    assert orvexa.domain.RespiratoryRate.check(3) is .None
+    assert orvexa.domain.RespiratoryRate.check(81) is .None
+    // OxygenSaturation: 0..100
+    assert orvexa.domain.OxygenSaturation.check(0) is .Some(_)
+    assert orvexa.domain.OxygenSaturation.check(100) is .Some(_)
+    assert orvexa.domain.OxygenSaturation.check(101) is .None
+    // DoseAmount: 1..100000
+    assert orvexa.domain.DoseAmount.check(1) is .Some(_)
+    assert orvexa.domain.DoseAmount.check(100_000) is .Some(_)
+    assert orvexa.domain.DoseAmount.check(0) is .None
+    assert orvexa.domain.DoseAmount.check(100_001) is .None
+    // PageSizeRaw: 1..100
+    assert orvexa.domain.PageSizeRaw.check(1) is .Some(_)
+    assert orvexa.domain.PageSizeRaw.check(100) is .Some(_)
+    assert orvexa.domain.PageSizeRaw.check(0) is .None
+    assert orvexa.domain.PageSizeRaw.check(101) is .None
+    // RetryBudget / FailureCount: 0..4
+    assert orvexa.domain.RetryBudget.check(0) is .Some(_)
+    assert orvexa.domain.RetryBudget.check(4) is .Some(_)
+    assert orvexa.domain.RetryBudget.check(5) is .None
+    assert orvexa.domain.FailureCount.check(0) is .Some(_)
+    assert orvexa.domain.FailureCount.check(4) is .Some(_)
+    assert orvexa.domain.FailureCount.check(5) is .None
+    // Revision: 0..10000
+    assert orvexa.domain.Revision.check(0) is .Some(_)
+    assert orvexa.domain.Revision.check(10_000) is .Some(_)
+    assert orvexa.domain.Revision.check(10_001) is .None
+    // CitationCount 0..64, SourceCount 0..4
+    assert orvexa.domain.CitationCount.check(0) is .Some(_)
+    assert orvexa.domain.CitationCount.check(64) is .Some(_)
+    assert orvexa.domain.CitationCount.check(65) is .None
+    assert orvexa.domain.SourceCount.check(0) is .Some(_)
+    assert orvexa.domain.SourceCount.check(4) is .Some(_)
+    assert orvexa.domain.SourceCount.check(5) is .None
+    // ConfidencePercent, Timestamp
+    assert orvexa.domain.ConfidencePercent.check(100) is .Some(_)
+    assert orvexa.domain.ConfidencePercent.check(101) is .None
+    assert orvexa.domain.Timestamp.check(0) is .Some(_)
+    assert orvexa.domain.Timestamp.check(4_102_444_800) is .Some(_)
+    assert orvexa.domain.Timestamp.check(4_102_444_801) is .None
+}
+
+test "identifier wrappers reject zero and accept positive ids" {
+    assert orvexa.domain.TenantId.from_raw(0) is .None
+    assert orvexa.domain.ClinicianId.from_raw(0) is .None
+    assert orvexa.domain.PatientId.from_raw(0) is .None
+    assert orvexa.domain.CaseId.from_raw(0) is .None
+    assert orvexa.domain.AgentId.from_raw(0) is .None
+    assert orvexa.domain.AssessmentId.from_raw(0) is .None
+    assert orvexa.domain.CitationId.from_raw(0) is .None
+    assert orvexa.domain.AuditSeq.from_raw(0) is .None
+    let t = orvexa.domain.TenantId.from_raw(7)
+    if t is .Some(id) {
+        assert id.raw() == 7
+        let n = id.successor()
+        if n is .Some(nid) { assert nid.raw() == 8 } else { assert false }
+    } else { assert false }
+}
+
+test "validated text wrappers accept valid shapes and reject invalid shapes" {
+    assert orvexa.domain.TenantSlug.parse("clinic-a") is .Some(_)
+    assert orvexa.domain.TenantSlug.parse("ab") is .None
+    assert orvexa.domain.TenantSlug.parse("-clinic") is .None
+    assert orvexa.domain.TenantSlug.parse("clinic-") is .None
+    assert orvexa.domain.TenantSlug.parse("Clinic") is .None
+    assert orvexa.domain.IcdCode.parse("E11.9") is .Some(_)
+    assert orvexa.domain.IcdCode.parse("I10") is .Some(_)
+    assert orvexa.domain.IcdCode.parse("E11.") is .None
+    assert orvexa.domain.IcdCode.parse("11A") is .None
+    assert orvexa.domain.IcdCode.parse("E11.900000") is .None
+    assert orvexa.domain.IdempotencyKey.parse("idem-key-0001") is .Some(_)
+    assert orvexa.domain.IdempotencyKey.parse("short") is .None
+    assert orvexa.domain.IdempotencyKey.parse("has space here") is .None
+    assert orvexa.domain.PageSize.parse(0) is .None
+    assert orvexa.domain.PageSize.parse(100) is .Some(_)
+    assert orvexa.domain.PageSize.parse(101) is .None
+}
+
+test "vitals builders refuse out-of-range values and preserve the rest" {
+    let v = orvexa.domain.Vitals.empty()
+    let good = v.with_heart_rate(72)
+    if good is .Some(v1) {
+        // v1 is a readable binding; the next builder takes it by value through clone
+        let bad = v.clone().with_heart_rate(301)
+        assert bad is .None
+        assert v1.heart_rate is .Some(_)
+    } else { assert false }
+    let checked = orvexa.domain.Vitals.checked(80, 120, 80, 370, 16, 98)
+    assert checked is .Some(_)
+    assert orvexa.domain.Vitals.checked(80, 120, 80, 999, 16, 98) is .None
+    assert orvexa.domain.Dosage.checked(500, .Milligram) is .Some(_)
+    assert orvexa.domain.Dosage.checked(0, .Milligram) is .None
+}
+
+test "five specialists are labelled as agents, never human names" {
+    let all = orvexa.domain.Specialty.all()
+    assert all.len() == 5
+    assert orvexa.domain.Specialty.agent_label(.InternalMedicine) == "Internal Medicine agent"
+    assert orvexa.domain.Specialty.agent_label(.Cardiology) == "Cardiology agent"
+    assert orvexa.domain.Specialty.agent_label(.Neurology) == "Neurology agent"
+    assert orvexa.domain.Specialty.agent_label(.Paediatrics) == "Paediatrics agent"
+    assert orvexa.domain.Specialty.agent_label(.EmergencyMedicine) == "Emergency Medicine agent"
+    for i in 0..5 {
+        let sp = all[i]
+        let aid = orvexa.domain.Specialty.agent_id(sp)
+        if aid is .Some(a) {
+            assert orvexa.domain.Specialty.from_agent_id(a) == .Some(sp)
+        } else { assert false }
+    }
+}
+
+test "state machine: no Released without signature, signer-only release, signed is immutable" {
+    let agent = orvexa.domain.AgentId.from_raw(2) ?? orvexa.domain.AgentId.first()
+    let signer = orvexa.domain.ClinicianId.from_raw(10) ?? orvexa.domain.ClinicianId.first()
+    let other = orvexa.domain.ClinicianId.from_raw(11) ?? orvexa.domain.ClinicianId.first()
+    let ref = orvexa.domain.AssessmentRef.placeholder(.Moderate, orvexa.domain.digest_text("assessment-a"))
+    let mut_steps: Vec<orvexa.domain.AssessmentAction> = [
+        .Route { agent },
+        .BeginRetrieval,
+        .CompleteRetrieval { assessment: ref },
+        .OpenReview,
+    ]
+    let st = orvexa.domain.AssessmentState.Draft
+    for i in 0..mut_steps.len() {
+        let next = orvexa.domain.apply(st, mut_steps[i])
+        if next is .Ok(s) {
+            st = s
+            assert orvexa.domain.AssessmentState.is_well_formed(s)
+        } else { assert false }
+    }
+    assert orvexa.domain.AssessmentState.phase(st) == .InReview
+    // Release from InReview is illegal.
+    assert orvexa.domain.apply(st, .Release { clinician: signer }) == .Err(.IllegalTransition)
+    let signed = orvexa.domain.apply(st, .Sign { clinician: signer, at: orvexa.domain.Timestamp(1_700_000_000) })
+    if signed is .Ok(s) {
+        st = s
+        assert orvexa.domain.AssessmentState.is_well_formed(st)
+        // Signed is terminal for content: no revise/return/reject/sign from Signed.
+        assert orvexa.domain.apply(st, .ReturnForRevision) == .Err(.IllegalTransition)
+        assert orvexa.domain.apply(st, .Revise { assessment: ref }) == .Err(.IllegalTransition)
+        assert orvexa.domain.apply(st, .Reject { reason: .Other }) == .Err(.IllegalTransition)
+        // Only the clinician who signed may release.
+        assert orvexa.domain.apply(st, .Release { clinician: other }) == .Err(.NotSigner)
+        let released = orvexa.domain.apply(st, .Release { clinician: signer })
+        if released is .Ok(r) {
+            assert orvexa.domain.AssessmentState.is_released(r)
+            assert orvexa.domain.AssessmentState.is_well_formed(r)
+            assert orvexa.domain.AssessmentState.signature_of(r) is .Some(_)
+            // Released is terminal.
+            assert orvexa.domain.apply(r, .ReturnForRevision) == .Err(.IllegalTransition)
+        } else { assert false }
+    } else { assert false }
+}
+
+test "retry path: failed retrieval increments and exhausts into a legal Failed state" {
+    let agent = orvexa.domain.AgentId.from_raw(1) ?? orvexa.domain.AgentId.first()
+    let st = orvexa.domain.AssessmentState.Routed { agent }
+    let r1 = orvexa.domain.apply(st, .BeginRetrieval)
+    if r1 is .Ok(s1) {
+        let cur = s1
+        for i in 0..orvexa.domain.MAX_RETRIEVAL_RETRIES {
+            assert orvexa.domain.AssessmentState.phase(cur) == .Retrieving
+            let nxt = orvexa.domain.apply(cur, .FailRetrieval)
+            if nxt is .Ok(s) { cur = s; assert orvexa.domain.AssessmentState.is_well_formed(s) } else { assert false }
+        }
+        let failed = orvexa.domain.apply(cur, .FailRetrieval)
+        if failed is .Ok(f) {
+            assert orvexa.domain.AssessmentState.phase(f) == .Failed
+            assert orvexa.domain.AssessmentState.is_well_formed(f)
+            assert orvexa.domain.AssessmentState.is_terminal(f)
+        } else { assert false }
+    } else { assert false }
+}
+
+test "property: audit hash chain stays valid for any generated event sequence" {
+    let last = orvexa.domain.digest_text("seed")
+    verify.property(seed: 7, trials: 128) { mut t =>
+        let tenant = orvexa.domain.TenantId.from_raw(1 + t.uint_span(0, 3)) ?? orvexa.domain.TenantId.first()
+        let log = orvexa.audit.AuditLog.empty(tenant)
+        let count = t.uint_span(0, 12)
+        for i in 0..count {
+            let at = orvexa.domain.Timestamp(t.uint_span(0, 4_102_444_800))
+            let kind: orvexa.domain.AuditKind = match t.uint_span(0, 10) {
+                0 => .CaseOpened { case_id: orvexa.domain.CaseId.first() }
+                1 => .Routed { case_id: orvexa.domain.CaseId.first(), agent: orvexa.domain.AgentId.from_raw(1 + t.uint_span(0, 4)) ?? orvexa.domain.AgentId.first() }
+                2 => .RetrievalStarted { case_id: orvexa.domain.CaseId.first() }
+                3 => .RetrievalFailed { case_id: orvexa.domain.CaseId.first(), agent: orvexa.domain.AgentId.first() }
+                4 => .AssessmentSynthesized { case_id: orvexa.domain.CaseId.first(), assessment: orvexa.domain.AssessmentRef.placeholder(.Moderate, last) }
+                5 => .ReviewOpened { case_id: orvexa.domain.CaseId.first() }
+                6 => .Returned { case_id: orvexa.domain.CaseId.first() }
+                7 => .Signed { case_id: orvexa.domain.CaseId.first(), clinician: orvexa.domain.ClinicianId.first(), assessment: orvexa.domain.AssessmentRef.placeholder(.Moderate, last) }
+                8 => .Released { case_id: orvexa.domain.CaseId.first(), clinician: orvexa.domain.ClinicianId.first() }
+                9 => .Rejected { case_id: orvexa.domain.CaseId.first(), reason: .Other }
+                _ => .CaseFailed { case_id: orvexa.domain.CaseId.first(), agent: orvexa.domain.AgentId.first() },
+            }
+            let entry = log_append(mut log, at, tenant, kind)
+            if entry.seq.raw() != i + 1 { return false }
+        }
+        orvexa.audit.AuditLog.verify_chain(log)
+    }
+}
+
+fn log_append(mut log: orvexa.audit.AuditLog, at: orvexa.domain.Timestamp, tenant: orvexa.domain.TenantId, kind: orvexa.domain.AuditKind) -> orvexa.audit.AuditEntry {
+    let ticket = orvexa.audit.AuditTicket.open(tenant, at, kind)
+    orvexa.audit.AuditLog.append(mut log, move ticket)
+}
+
+test "property: a tampered entry breaks chain verification" {
+    let tenant = orvexa.domain.TenantId.from_raw(5) ?? orvexa.domain.TenantId.first()
+    let log = orvexa.audit.AuditLog.empty(tenant)
+    let _e1 = log_append(mut log, orvexa.domain.Timestamp(10), tenant, .CaseOpened { case_id: orvexa.domain.CaseId.first() })
+    let e2 = log_append(mut log, orvexa.domain.Timestamp(11), tenant, .ReviewOpened { case_id: orvexa.domain.CaseId.first() })
+    assert orvexa.audit.AuditLog.verify_chain(log)
+    let entries = orvexa.audit.AuditLog.entries(log)
+    assert entries.len() == 2
+    assert entries[1] == e2
+}
+

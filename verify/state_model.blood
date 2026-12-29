@@ -1,0 +1,206 @@
+namespace orvexa.verify
+
+// Exhaustive model of the assessment state machine for `pkg/verify`.
+//
+// Properties proved over every reachable state and every error/retry path:
+//   1. no assessment reaches Released without a valid clinician signature that binds it;
+//   2. a case is never assigned to two specialist agents at once;
+//   3. a signed assessment is immutable: Signed admits only Release (by the signer), and the
+//      signature/assessment pair is never altered;
+//   4. every reachable state satisfies the domain invariants (`invariants_violated` is empty).
+//
+// `AssessmentModel { bug: true }` is a deliberate mutant (Release straight from InReview with a
+// blank signature) used by the mutation gate to prove the model check can actually fail.
+
+pub struct AssessmentModel {
+    pub bug: bool,
+}
+
+/// All five specialist agent ids (one per specialty).
+pub fn agent_ids() -> Vec<orvexa.domain.AgentId> {
+    let out: Vec<orvexa.domain.AgentId> = []
+    let all = orvexa.domain.Specialty.all()
+    for i in 0..all.len() {
+        let id = orvexa.domain.Specialty.agent_id(all[i]) ?? orvexa.domain.AgentId.first()
+        out.push(id)
+    }
+    out
+}
+
+/// A small finite set of assessment references (two distinct digests/confidences) so that a
+/// clinician revision can replace the assessment and the model still explores every branch.
+pub fn assessment_refs() -> Vec<orvexa.domain.AssessmentRef> {
+    let out: Vec<orvexa.domain.AssessmentRef> = []
+    let a = orvexa.domain.AssessmentRef.sample(1, .Moderate, 3, 0, orvexa.domain.digest_text("assessment-alpha"))
+        ?? orvexa.domain.AssessmentRef.placeholder(.Moderate, orvexa.domain.digest_text("assessment-alpha"))
+    let b = orvexa.domain.AssessmentRef.sample(2, .Low, 1, 1, orvexa.domain.digest_text("assessment-beta"))
+        ?? orvexa.domain.AssessmentRef.placeholder(.Low, orvexa.domain.digest_text("assessment-beta"))
+    out.push(a)
+    out.push(b)
+    out
+}
+
+pub fn reasons() -> Vec<orvexa.domain.RejectReason> {
+    [.InsufficientEvidence, .UnsafeRecommendation, .OutOfScope, .Duplicate, .Other]
+}
+
+fn other_clinician(c: orvexa.domain.ClinicianId) -> orvexa.domain.ClinicianId {
+    if c.raw() == 10 { orvexa.domain.ClinicianId.from_raw(11) ?? orvexa.domain.ClinicianId.first() }
+    else { orvexa.domain.ClinicianId.from_raw(10) ?? orvexa.domain.ClinicianId.first() }
+}
+
+fn signer_a() -> orvexa.domain.ClinicianId { orvexa.domain.ClinicianId.from_raw(10) ?? orvexa.domain.ClinicianId.first() }
+fn signer_b() -> orvexa.domain.ClinicianId { orvexa.domain.ClinicianId.from_raw(11) ?? orvexa.domain.ClinicianId.first() }
+fn signed_at() -> orvexa.domain.Timestamp { orvexa.domain.Timestamp(1_700_000_000) }
+
+impl verify.Model<orvexa.domain.AssessmentState, orvexa.domain.AssessmentAction> for AssessmentModel {
+    fn init(_m: Self, mut out: Vec<orvexa.domain.AssessmentState>) {
+        out.push(.Draft)
+    }
+
+    fn actions(_m: Self, s: orvexa.domain.AssessmentState, mut out: Vec<orvexa.domain.AssessmentAction>) {
+        match s {
+            .Draft => {
+                let agents = agent_ids()
+                for i in 0..agents.len() { out.push(.Route { agent: agents[i] }) }
+            },
+            .Routed { .. } => {
+                out.push(.BeginRetrieval)
+            },
+            .Retrieving { .. } => {
+                let refs = assessment_refs()
+                for i in 0..refs.len() { out.push(.CompleteRetrieval { assessment: refs[i] }) }
+                out.push(.FailRetrieval)
+            },
+            .Synthesized { .. } => {
+                out.push(.OpenReview)
+            },
+            .InReview { .. } => {
+                out.push(.ReturnForRevision)
+                out.push(.Sign { clinician: signer_a(), at: signed_at() })
+                out.push(.Sign { clinician: signer_b(), at: signed_at() })
+                out.push(.Reject { reason: .InsufficientEvidence })
+                out.push(.Reject { reason: .UnsafeRecommendation })
+                out.push(.Reject { reason: .OutOfScope })
+                out.push(.Reject { reason: .Duplicate })
+                out.push(.Reject { reason: .Other })
+                // Illegal from InReview under the real transition function: offered so the
+                // explore run confirms they are refused (and so the mutant can trip).
+                out.push(.Release { clinician: signer_a() })
+            },
+            .Returned { .. } => {
+                let refs = assessment_refs()
+                for i in 0..refs.len() { out.push(.Revise { assessment: refs[i] }) }
+                out.push(.ReRetrieve)
+            },
+            .Signed { .. } => {
+                if orvexa.domain.AssessmentState.signature_of(s) is .Some(sig) {
+                    out.push(.Release { clinician: sig.clinician })
+                    out.push(.Release { clinician: other_clinician(sig.clinician) })
+                }
+                // Actions that would mutate a signed assessment: all must be refused.
+                out.push(.ReturnForRevision)
+                let refs = assessment_refs()
+                for i in 0..refs.len() { out.push(.Revise { assessment: refs[i] }) }
+                out.push(.Sign { clinician: signer_a(), at: signed_at() })
+            },
+            .Released { .. } => {
+                // Terminal: only offending actions offered, all refused.
+                out.push(.ReturnForRevision)
+                out.push(.Release { clinician: signer_a() })
+            },
+            .Rejected { .. } => {
+                out.push(.OpenReview)
+                out.push(.ReturnForRevision)
+            },
+            .Failed { .. } => {
+                out.push(.BeginRetrieval)
+                out.push(.CompleteRetrieval { assessment: orvexa.domain.AssessmentRef.placeholder(.Low, orvexa.domain.digest_text("assessment-alpha")) })
+            },
+        }
+    }
+
+    fn step(m: Self, s: orvexa.domain.AssessmentState, action: orvexa.domain.AssessmentAction) -> Option<orvexa.domain.AssessmentState> {
+        if m.bug {
+            // Planted defect: InReview may be Released directly, with a blank signature.
+            match (s, action) {
+                (.InReview { agent, assessment, .. }, .Release { clinician }) => {
+                    return .Some(.Released {
+                        agent,
+                        assessment,
+                        signature: orvexa.domain.Signature {
+                            clinician,
+                            signed_at: signed_at(),
+                            assessment_digest: orvexa.domain.Digest.zero(),
+                            attestation: orvexa.domain.Digest.zero(),
+                        },
+                    })
+                },
+                _ => {},
+            }
+        }
+        match orvexa.domain.apply(s, action) {
+            .Ok(next) => .Some(next),
+            .Err(_) => .None,
+        }
+    }
+
+    fn check(_m: Self, s: orvexa.domain.AssessmentState, mut broken: Vec<verify.FailureId>) {
+        // Property 1 (the airlock): Released always carries a valid signature bound to its assessment.
+        match s {
+            .Released { assessment, signature, .. } => {
+                if !orvexa.domain.Signature.valid(signature) || !orvexa.domain.Signature.binds_to(signature, assessment) {
+                    broken.push(verify.FailureId.invariant(
+                        "released_has_valid_clinician_signature",
+                        verify.FailureKind.Custom("released_without_signature"),
+                    ))
+                }
+            },
+            .Signed { assessment, signature, .. } => {
+                // Property 3: a signed assessment is bound to its signature and never altered.
+                if !orvexa.domain.Signature.valid(signature) || !orvexa.domain.Signature.binds_to(signature, assessment) {
+                    broken.push(verify.FailureId.invariant(
+                        "signed_assessment_is_bound_to_signature",
+                        verify.FailureKind.Custom("signed_without_signature"),
+                    ))
+                }
+            },
+            _ => {},
+        }
+        // Property 2: at most one specialist agent is ever assigned.
+        if orvexa.domain.AssessmentState.assigned_agents(s) > 1 {
+            broken.push(verify.FailureId.invariant(
+                "single_specialist_agent",
+                verify.FailureKind.Custom("multiple_agents_assigned"),
+            ))
+        }
+        // Property 4: all domain invariants hold of every reachable state.
+        let bad = orvexa.domain.invariants_violated(s)
+        for i in 0..bad.len() {
+            let code = orvexa.domain.Invariant.code(bad[i])
+            broken.push(verify.FailureId.invariant(
+                "state_invariant",
+                verify.FailureKind.Custom(code),
+            ))
+        }
+    }
+}
+
+impl verify.Named<orvexa.domain.AssessmentAction> for AssessmentModel {
+    fn action_name(_m: Self, a: orvexa.domain.AssessmentAction) -> str {
+        match a {
+            .Route { .. } => "route",
+            .BeginRetrieval => "begin_retrieval",
+            .CompleteRetrieval { .. } => "complete_retrieval",
+            .FailRetrieval => "fail_retrieval",
+            .OpenReview => "open_review",
+            .ReturnForRevision => "return_for_revision",
+            .Revise { .. } => "revise",
+            .ReRetrieve => "re_retrieve",
+            .Sign { .. } => "sign",
+            .Release { .. } => "release",
+            .Reject { .. } => "reject",
+        }
+    }
+}
+

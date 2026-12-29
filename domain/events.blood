@@ -1,0 +1,151 @@
+namespace orvexa.domain
+
+// Case records, audit vocabulary and tenant vocabulary. Pure data, zero `needs`.
+
+@derive(Eq, Copy, Show)
+pub struct PageSize { raw: PageSizeRaw }
+
+pub fn PageSize.parse(n: u64) -> Option<PageSize> {
+    if PageSizeRaw.check(n) is .Some(v) { .Some(PageSize { raw: v }) } else { .None }
+}
+pub fn PageSize.raw(p: PageSize) -> u64 { p.raw }
+pub fn PageSize.default_size() -> PageSize { PageSize { raw: PageSizeRaw(25) } }
+
+@derive(Eq, Copy, Show)
+pub struct PageRequest { pub limit: PageSize, pub after: Option<CaseId> }
+
+pub struct PageResult { pub cases: Vec<CaseRecord>, pub next: Option<CaseId>, pub total: u64 }
+
+// ---------------------------------------------------------------- tenant & clinician records
+
+pub struct TenantRecord {
+    pub id: TenantId,
+    pub slug: TenantSlug,
+    pub display_name: str,
+    pub key_digest: Digest,
+    pub created_at: Timestamp,
+}
+
+/// A case as stored. Deliberately no `Show`: this record carries PHI (complaint free text).
+pub struct CaseRecord {
+    pub id: CaseId,
+    pub tenant: TenantId,
+    pub patient: Patient,
+    pub ordering_clinician: ClinicianId,
+    pub complaint: str,
+    pub vitals: Vitals,
+    pub state: AssessmentState,
+    pub assessment: Option<Assessment>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+pub fn new_case(id: CaseId, tenant: TenantId, patient: Patient, clinician: ClinicianId, move complaint: str, vitals: Vitals, at: Timestamp) -> CaseRecord {
+    CaseRecord {
+        id, tenant, patient, ordering_clinician: clinician, complaint, vitals: vitals.clone(),
+        state: .Draft, assessment: .None, created_at: at, updated_at: at,
+    }
+}
+
+/// A case is visible only if it belongs to the scope's tenant. The single tenancy predicate.
+pub fn CaseRecord.visible_to(rec: CaseRecord, tenant: TenantId) -> bool {
+    rec.tenant == tenant
+}
+
+// ---------------------------------------------------------------- audit vocabulary
+
+@derive(Eq, Hash, Copy, Show)
+pub enum AuditKind {
+    CaseOpened { case_id: CaseId },
+    Routed { case_id: CaseId, agent: AgentId },
+    RetrievalStarted { case_id: CaseId },
+    RetrievalFailed { case_id: CaseId, agent: AgentId },
+    AssessmentSynthesized { case_id: CaseId, assessment: AssessmentRef },
+    ReviewOpened { case_id: CaseId },
+    Returned { case_id: CaseId },
+    Signed { case_id: CaseId, clinician: ClinicianId, assessment: AssessmentRef },
+    Released { case_id: CaseId, clinician: ClinicianId },
+    Rejected { case_id: CaseId, reason: RejectReason },
+    CaseFailed { case_id: CaseId, agent: AgentId },
+}
+
+pub fn AuditKind.code(k: AuditKind) -> str {
+    match k {
+        .CaseOpened { .. } => "case_opened"
+        .Routed { .. } => "routed"
+        .RetrievalStarted { .. } => "retrieval_started"
+        .RetrievalFailed { .. } => "retrieval_failed"
+        .AssessmentSynthesized { .. } => "assessment_synthesized"
+        .ReviewOpened { .. } => "review_opened"
+        .Returned { .. } => "returned"
+        .Signed { .. } => "signed"
+        .Released { .. } => "released"
+        .Rejected { .. } => "rejected"
+        .CaseFailed { .. } => "case_failed"
+    }
+}
+
+pub fn AuditKind.case_id(k: AuditKind) -> CaseId {
+    match k {
+        .CaseOpened { case_id } | .Routed { case_id, .. } | .RetrievalStarted { case_id }
+        | .RetrievalFailed { case_id, .. } | .AssessmentSynthesized { case_id, .. }
+        | .ReviewOpened { case_id } | .Returned { case_id } | .Signed { case_id, .. }
+        | .Released { case_id, .. } | .Rejected { case_id, .. } | .CaseFailed { case_id, .. } => case_id,
+    }
+}
+
+fn push_digest(mut b: std.bytes.Bytes, d: Digest) {
+    b.push_u64(d.hi)
+    b.push_u64(d.lo)
+}
+
+/// Payload digest for an audit kind: covers every id and assessment fingerprint in the event.
+pub fn AuditKind.payload_digest(k: AuditKind) -> Digest {
+    let b = std.bytes.Bytes.new()
+    b.push_str("orvexa-audit-kind-v1|")
+    b.push_str(AuditKind.code(k))
+    b.push_str("|${AuditKind.case_id(k).raw()}|")
+    match k {
+        .Routed { agent, .. } | .RetrievalFailed { agent, .. } | .CaseFailed { agent, .. } => {
+            b.push_u64(agent.raw())
+        }
+        .AssessmentSynthesized { assessment, .. } => {
+            b.push_u64(assessment.id.raw())
+            push_digest(mut b, assessment.digest)
+        }
+        .Signed { clinician, assessment, .. } => {
+            b.push_u64(clinician.raw())
+            b.push_u64(assessment.id.raw())
+            push_digest(mut b, assessment.digest)
+        }
+        .Released { clinician, .. } => {
+            b.push_u64(clinician.raw())
+        }
+        .Rejected { reason, .. } => {
+            b.push_str(RejectReason.code(reason))
+        }
+        _ => {}
+    }
+    let h = std.hash.blake3(b.view_of())
+    Digest { hi: std.bytes.load_u64_be(h, 0), lo: std.bytes.load_u64_be(h, 8) }
+}
+
+/// The hash-chain link: blake3 over previous hash, tenant, sequence, timestamp and payload digest.
+pub fn audit_link(prev: Digest, tenant: TenantId, seq: AuditSeq, at: Timestamp, kind: AuditKind) -> Digest {
+    let b = std.bytes.Bytes.new()
+    b.push_str("orvexa-audit-entry-v1|")
+    push_digest(mut b, prev)
+    b.push_byte(124)
+    b.push_u64(tenant.raw())
+    b.push_byte(124)
+    b.push_u64(seq.raw())
+    b.push_byte(124)
+    let at_u: u64 = at
+    b.push_u64(at_u)
+    b.push_byte(124)
+    push_digest(mut b, AuditKind.payload_digest(kind))
+    let h = std.hash.blake3(b.view_of())
+    Digest { hi: std.bytes.load_u64_be(h, 0), lo: std.bytes.load_u64_be(h, 8) }
+}
+
+
