@@ -1,0 +1,10 @@
+Package {
+    name: "orvexa.ui_shared"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "orvexa.domain" }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

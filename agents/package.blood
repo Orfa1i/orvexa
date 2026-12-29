@@ -1,0 +1,11 @@
+Package {
+    name: "orvexa.agents"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "orvexa.domain" }
+        Dep { name: "orvexa.effects", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "orvexa.knowledge", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

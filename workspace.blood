@@ -1,0 +1,23 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "domain",
+        "effects",
+        "store",
+        "audit",
+        "knowledge",
+        "agents",
+        "pipeline",
+        "verify",
+        "obs",
+        "api",
+        "ui_shared",
+        "app",
+        "web",
+        "tui",
+    ]
+    grants: [
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

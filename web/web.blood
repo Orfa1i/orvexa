@@ -1,0 +1,5 @@
+namespace orvexa.web
+
+pub fn main() -> u8 {
+    0
+}
