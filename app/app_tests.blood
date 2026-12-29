@@ -55,7 +55,7 @@ test "headless desktop keyboard navigation queue -> review -> signoff -> release
     w.input_with(mut s, .Key { key: .Char { ch: 'e' } }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
     assert s.editing_note
     let _ = w.step_with(s, mut sh, text, orvexa.ui_shared.draw)
-    let field_id = ui.key("root").child("amend_box").child("amend_field")
+    let field_id = orvexa.ui_shared.amend_field_id()
     w.input_with(mut s, .Focus { id: field_id }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
     w.input_with(mut s, .Commit { text: "Verify ABCD2 score", composed: false }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
     assert s.amend_note == "Verify ABCD2 score"

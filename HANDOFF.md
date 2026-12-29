@@ -84,3 +84,16 @@ All 12 checks passed sequentially on a fresh temporary `--db` store:
 4. P-4 idempotency on review/release; P-5 rate-limit keying; P-8 retrieval receipts.
 5. **Git:** `origin` = `Orfa1i/orvexa`, whose `main` has an unrelated 4-commit history. Nothing has been pushed. The user must decide: a new branch, or replacing `main`.
 6. **New defect (live run, 2026-12-29):** `case_id` / `signature_id` are random u64 values above 2^53 and are serialized as JSON numbers. JavaScript `JSON.parse` rounds them, so browser clients (including `web/app.js`) address the wrong case (404). Fix: serialize IDs as JSON strings, or cap generated IDs at 2^53. Live end-to-end demo script with stub upstreams: see this session's scratchpad (`stubs.mjs`, `demo.sh`). Not committed.
+
+## 6. Session 2026-12-29 (c): Physician Workstation UI/UX redesign (`ui_shared/workstation.blood`)
+
+Applied DESIGN_BLUEPRINT.md §C to the shared `pkg/ui` workstation (desktop + wasm + same state machine):
+- **Tokens:** `Pal` light/dark palettes (AAA state pairs, no green anywhere). Released = teal "locked", selection/focus = neutral blue, never red. Toggle `t` / app-bar button (`WorkstationState.light_theme`, `WorkstationMsg.ToggleTheme`).
+- **Shell:** app bar (brand, Queue→Review→Sign-off stepper, tenant chip, clinician·signer chip), keycap footer hints, status line.
+- **Queue:** columns CASE / SPECIALIST AGENT (rectangular chip, never avatar) / STATE pill (dot + label) / CONFIDENCE (4-rung ladder + label) / SOURCES (P F R M strip; missing = hollow ring + red letter, never omitted). Selected-case preview pane with per-source status and vitals tiles. No complaint/notes text in queue.
+- **Review:** sticky decision-support banner (pre-signature only), vitals tiles with HIGH/LOW, "Model text · unverified" pill, numbered citations, explicit "X did not respond" rows. Locked records get a teal "SIGNED RECORD · READ ONLY" banner instead.
+- **Sign-off:** "What you are signing" summary, degraded-evidence warning (lists failed sources), attestation card, airlock progress, teal locked confirmation.
+- **Bugs fixed while walking the flow:** released sign-off Esc said "Return to Queue" but went to Review; locked records still bound Enter/e/r and opened the amendment editor (now guarded in `apply_msg` too); **adult HR/BP/RR ranges were flagging paediatric patients** — now adult-only (`is_adult`, >= 216 months), SpO2/temperature flags stay universal, peds caption shown.
+- Window default 1280x820. Amendment field path centralised in `amend_field_id()` (layout moved it under `panes/left`).
+- Verified: `blood check` ok, `blood lint` 0, `blood test --all-reaching` 53/53, `--release --skip-tag vm` 52/52; rebuilt `dist/orvexa-app.exe` + `web/dist/orvexa_web.wasm`; screenshots of every screen in both themes, including the release flow and the locked review.
+- Not done: the web canvas painter (`web/app.js`) was not re-screenshotted in a browser; the inline `<style>` CSP issue in `web/index.html` is still open; and there is no motion/transition tokens pass yet.

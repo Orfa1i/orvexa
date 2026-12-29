@@ -38,3 +38,39 @@ test "reject transitions case to Rejected without releasing" {
     assert s.cases[0u64].lifecycle.state is .Rejected
     assert s.cases[0u64].lifecycle.signature.is_none()
 }
+
+test "released record is read-only in the workstation and theme toggles" {
+    let s = sample_workstation_state()
+    assert !s.light_theme
+    apply_msg(mut s, .ToggleTheme)
+    assert s.light_theme
+
+    apply_msg(mut s, .OpenSelected)
+    apply_msg(mut s, .BeginSignOff)
+    apply_msg(mut s, .ToggleAttestation)
+    apply_msg(mut s, .ConfirmSignAndRelease)
+    assert s.cases[0u64].lifecycle.state is .Released
+
+    // Locked record: amendment editor and attestation cannot be re-opened.
+    apply_msg(mut s, .BackToQueue)
+    apply_msg(mut s, .OpenSelected)
+    apply_msg(mut s, .ToggleEditNote)
+    assert !s.editing_note
+    let before = s.attestation_confirmed
+    apply_msg(mut s, .ToggleAttestation)
+    assert s.attestation_confirmed == before
+    apply_msg(mut s, .BeginSignOff)
+    assert s.screen is .Review
+    apply_msg(mut s, .RejectCase)
+    assert s.cases[0u64].lifecycle.state is .Released
+}
+
+test "adult-only vital flags never apply to paediatric ages" {
+    assert is_adult(216u64)
+    assert !is_adult(215u64)
+    assert !is_adult(96u64)
+    assert hr_flag(124u64)
+    assert spo2_flag(93u64)
+    assert temp_flag(384u64)
+    assert !temp_flag(371u64)
+}

@@ -39,6 +39,8 @@ pub struct WorkstationState {
     pub editing_note: bool = false,
     pub attestation_confirmed: bool = false,
     pub status_banner: str = "Keyboard: Up/Down select case, Enter opens Case",
+    /// Light theme for bright ED/ward settings; dark for reading rooms. Identical layout.
+    pub light_theme: bool = false,
 }
 
 /// UI messages emitted by `draw` and handled by `on` / `on_runner`.
@@ -56,6 +58,7 @@ pub enum WorkstationMsg {
     RejectCase,
     ToggleAttestation,
     ConfirmSignAndRelease,
+    ToggleTheme,
 }
 
 priv fn make_phi(raw: str) -> orvexa.domain.PhiText {
@@ -281,15 +284,6 @@ priv fn confidence_label(band: orvexa.domain.ConfidenceBand) -> view str {
     }
 }
 
-priv fn confidence_tone(band: orvexa.domain.ConfidenceBand) -> ui.kit.BadgeTone {
-    match band {
-        .High => .Ok,
-        .Moderate => .Warn,
-        .Low => .Danger,
-        .Insufficient => .Danger,
-    }
-}
-
 priv fn source_label(src: orvexa.domain.KnowledgeSource) -> view str {
     match src {
         .PubMed => "PubMed",
@@ -317,283 +311,954 @@ priv fn format_citation_line(c: orvexa.domain.Citation) -> str {
     s
 }
 
+priv fn selected_locked(s: WorkstationState) -> bool {
+    match s.cases.get_view(s.selected_idx) {
+        .Some(c) => c.lifecycle.state.is_signed_or_released(),
+        .None => false,
+    }
+}
+
 priv fn selected_case_view(s: WorkstationState) -> Option<view WorkstationCase> from { s } {
     s.cases.get_view(s.selected_idx)
 }
 
-priv fn draw_safety_banner(mut v: ui.View<WorkstationMsg>, t: ui.Theme) {
-    let warn_bg = ui.Color.from_rgb(0x451a03u32, 1.0)
-    let warn_border = ui.Color.from_rgb(0xd97706u32, 1.0)
-    let warn_fg = ui.Color.from_rgb(0xfef3c7u32, 1.0)
+// ---------------------------------------------------------------------------
+// Visual system (DESIGN_BLUEPRINT.md §C.1). All state pairs measured >= 7:1 (WCAG AAA);
+// borders >= 3:1. No green anywhere: nothing AI-produced is "correct" by default, and a
+// released record reads as *locked* (teal), not *approved*.
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+priv struct Pal {
+    canvas: ui.Color,
+    surface: ui.Color,
+    raised: ui.Color,
+    border: ui.Color,
+    border_strong: ui.Color,
+    text: ui.Color,
+    muted: ui.Color,
+    primary: ui.Color,
+    on_primary: ui.Color,
+    danger: ui.Color,
+    review_fg: ui.Color,
+    review_bg: ui.Color,
+    degraded_fg: ui.Color,
+    degraded_bg: ui.Color,
+    missing_fg: ui.Color,
+    missing_bg: ui.Color,
+    released_fg: ui.Color,
+    released_bg: ui.Color,
+}
+
+priv fn hex(rgb: u32) -> ui.Color {
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+priv fn palette(light: bool) -> Pal {
+    if light {
+        return Pal {
+            canvas: hex(0xF6F6F4u32), surface: hex(0xFFFFFFu32), raised: hex(0xEEF0F3u32),
+            border: hex(0xD5D8DCu32), border_strong: hex(0x7A8088u32),
+            text: hex(0x1A1C1Eu32), muted: hex(0x4A4F55u32),
+            primary: hex(0x1F4FD1u32), on_primary: hex(0xFFFFFFu32), danger: hex(0xB42318u32),
+            review_fg: hex(0x5C3A00u32), review_bg: hex(0xFFF1CCu32),
+            degraded_fg: hex(0x8A2C0Du32), degraded_bg: hex(0xFFE8D9u32),
+            missing_fg: hex(0x8F1D1Du32), missing_bg: hex(0xFDE4E4u32),
+            released_fg: hex(0x0B4452u32), released_bg: hex(0xDCEFF3u32),
+        }
+    }
+    Pal {
+        canvas: hex(0x0B0D0Fu32), surface: hex(0x14171Au32), raised: hex(0x1C2025u32),
+        border: hex(0x2A2F35u32), border_strong: hex(0x6B737Cu32),
+        text: hex(0xE8EAEDu32), muted: hex(0xA6ADB5u32),
+        primary: hex(0x8FB0FFu32), on_primary: hex(0x0B0D0Fu32), danger: hex(0xFF8A8Au32),
+        review_fg: hex(0xFFD480u32), review_bg: hex(0x2A2008u32),
+        degraded_fg: hex(0xFFB98Au32), degraded_bg: hex(0x2B1407u32),
+        missing_fg: hex(0xFFA8A8u32), missing_bg: hex(0x2C0C0Cu32),
+        released_fg: hex(0x86D9E6u32), released_bg: hex(0x062228u32),
+    }
+}
+
+/// Clinical meaning of a lifecycle state, rendered as (label, fg, bg). The label is the
+/// non-color cue; tone alone never carries the meaning.
+priv fn state_tone(st: orvexa.domain.AssessmentState, p: Pal) -> (str, ui.Color, ui.Color) {
+    match st {
+        .InReview => ("Awaiting review", p.review_fg, p.review_bg),
+        .Synthesized => ("Synthesized", p.review_fg, p.review_bg),
+        .Signed => ("Signed", p.released_fg, p.released_bg),
+        .Released => ("Released · locked", p.released_fg, p.released_bg),
+        .Rejected => ("Rejected", p.missing_fg, p.missing_bg),
+        .Failed => ("Failed", p.missing_fg, p.missing_bg),
+        .Intake => ("Intake", p.muted, p.raised),
+        .Routed => ("Routed", p.muted, p.raised),
+        .Assigned => ("Assigned", p.muted, p.raised),
+        .Retrieving => ("Retrieving", p.muted, p.raised),
+    }
+}
+
+priv fn confidence_rungs(band: orvexa.domain.ConfidenceBand) -> u64 {
+    match band {
+        .High => 4u64,
+        .Moderate => 3u64,
+        .Low => 2u64,
+        .Insufficient => 1u64,
+    }
+}
+
+priv fn confidence_short(band: orvexa.domain.ConfidenceBand) -> str {
+    match band {
+        .High => "High",
+        .Moderate => "Moderate",
+        .Low => "Low",
+        .Insufficient => "Insufficient",
+    }
+}
+
+priv fn confidence_color(band: orvexa.domain.ConfidenceBand, p: Pal) -> ui.Color {
+    match band {
+        .High => p.text,
+        .Moderate => p.review_fg,
+        .Low => p.degraded_fg,
+        .Insufficient => p.missing_fg,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BtnKind {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+priv fn font(size: f32, face: u8) -> ui.Font {
+    ui.Font.sized(size, face)
+}
+
+priv fn txt(mut v: ui.View<WorkstationMsg>, key: str, s: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: font(size, face), color: .Some(color) })
+    v.text(key, s, st)
+}
+
+priv fn dot(mut v: ui.View<WorkstationMsg>, key: str, d: f32, fill: Option<ui.Color>, ring: ui.Color) {
+    let st = v.style(ui.Style { bg: fill, border_w: 1.5, border: .Some(ring), radius: d / 2.0 })
+    v.row(key, ui.Box { style: st, w: .Fixed(d), h: .Fixed(d) }, |mut _v| {})
+}
+
+priv fn pill(mut v: ui.View<WorkstationMsg>, key: str, label: str, fg: ui.Color, bg: ui.Color) {
     let st = v.style(ui.Style {
-        bg: .Some(warn_bg),
+        bg: .Some(bg),
         border_w: 1.0,
-        border: .Some(warn_border),
-        radius: 4.0,
-        pad: ui.Insets.xy(12.0, 8.0),
+        border: .Some(ui.Color.mix_srgb(bg, fg, 0.45)),
+        radius: 11.0,
+        pad: ui.Insets.xy(9.0, 3.0),
     })
-    v.row("safety_banner", ui.Box { style: st, w: .Fill, h: .Hug, align: .Center }, |mut v| {
-        let txt_st = v.style(ui.Style {
-            font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
-            color: .Some(warn_fg),
-        })
-        v.text("banner_text", REVIEW_BANNER_TEXT, txt_st)
+    v.row(key, ui.Box { style: st, w: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        dot(mut v, "d", 6.0, .Some(fg), fg)
+        txt(mut v, "l", label, 11.5, ui.FACE_SEMIBOLD, fg)
     })
 }
 
-priv fn draw_queue_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, t: ui.Theme) {
-
-    let hdr_st = v.style(ui.Style {
-        font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD),
-        color: .Some(t.text),
-    })
-    let sub_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
-        color: .Some(t.muted),
-    })
-    v.col("hdr", ui.Box { gap: 4.0 }, |mut v| {
-        v.text("title", "Orvexa Physician Workstation — Case Queue", hdr_st)
-        let clin_u = id_u64(s.clinician_id.id())
-        v.text("subtitle", "Clinician #${clin_u}  |  ${s.cases.len()} cases in queue  |  ${s.status_banner}", sub_st)
-    })
-
-    let list_st = v.style(ui.Style {
-        bg: .Some(t.surface),
+/// Agent identity is a rectangular label chip: never an avatar, never first person.
+priv fn agent_chip(mut v: ui.View<WorkstationMsg>, key: str, label: str, p: Pal) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.raised),
         border_w: 1.0,
-        border: .Some(t.border),
-        radius: 6.0,
-        pad: ui.Insets.all(8.0),
+        border: .Some(p.border_strong),
+        radius: 3.0,
+        pad: ui.Insets.xy(8.0, 3.0),
     })
-    v.col("queue_list", ui.Box { style: list_st, gap: 6.0 }, |mut v| {
-        let n = s.cases.len()
-        for i in 0u64..n {
-            let .Some(c) = s.cases.get_view(i) else { continue }
-            let active = i == s.selected_idx
-            let row_bg = if active { ui.Color.from_rgb(0x1f2937u32, 1.0) } else { t.bg }
-            let row_border = if active { t.accent } else { t.border }
-            let row_st = v.style(ui.Style {
-                bg: .Some(row_bg),
-                hover_bg: .Some(ui.Color.over_srgb(row_bg, t.text, 0.05)),
+    v.row(key, ui.Box { style: st, w: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        let sq = v.style(ui.Style { bg: .Some(p.muted), radius: 1.0 })
+        v.row("sq", ui.Box { style: sq, w: .Fixed(7.0), h: .Fixed(7.0) }, |mut _v| {})
+        txt(mut v, "l", label, 12.0, ui.FACE_MEDIUM, p.text)
+    })
+}
+
+priv fn kbd(mut v: ui.View<WorkstationMsg>, key: str, label: str, p: Pal) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.raised),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 4.0,
+        pad: ui.Insets.xy(6.0, 1.0),
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, align: .Center }, |mut v| {
+        txt(mut v, "k", label, 11.0, ui.FACE_SEMIBOLD, p.muted)
+    })
+}
+
+priv fn hint(mut v: ui.View<WorkstationMsg>, key: str, keys: str, what: str, p: Pal) {
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        kbd(mut v, "kbd", keys, p)
+        txt(mut v, "what", what, 12.0, ui.FACE_REGULAR, p.muted)
+    })
+}
+
+/// Buttons: one primary per screen; destructive actions are outlined until armed.
+priv fn btn(
+    mut v: ui.View<WorkstationMsg>,
+    key: str,
+    label: str,
+    shortcut: str,
+    kind: BtnKind,
+    enabled: bool,
+    move msg: WorkstationMsg,
+    p: Pal,
+) {
+    let (bg, fg, border) = match kind {
+        .Primary => (p.primary, p.on_primary, p.primary),
+        .Secondary => (p.surface, p.text, p.border_strong),
+        .Danger => (p.surface, p.danger, p.danger),
+    }
+    let st = v.style(ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(ui.Color.mix_srgb(bg, fg, 0.10)),
+        pressed_bg: .Some(ui.Color.mix_srgb(bg, fg, 0.20)),
+        border_w: if kind is .Primary { 0.0 } else { 1.0 },
+        border: .Some(border),
+        radius: 6.0,
+        pad: ui.Insets.xy(14.0, 8.0),
+        opacity: if enabled { 1.0 } else { 0.38 },
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        if enabled {
+            v.on_click(move msg)
+        }
+        txt(mut v, "label", label, 13.0, ui.FACE_SEMIBOLD, fg)
+        if !shortcut.is_empty() {
+            let kst = v.style(ui.Style {
                 border_w: 1.0,
-                border: .Some(row_border),
-                radius: 4.0,
-                pad: ui.Insets.xy(12.0, 10.0),
+                border: .Some(ui.Color.mix_srgb(bg, fg, 0.45)),
+                radius: 3.0,
+                pad: ui.Insets.xy(5.0, 0.0),
             })
-            let title_txt_st = v.style(ui.Style {
-                font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
-                color: .Some(t.text),
-            })
-            let meta_txt_st = v.style(ui.Style {
-                font: ui.Font.sized(12.0, ui.FACE_REGULAR),
-                color: .Some(t.muted),
-            })
-            v.row_ix(i, ui.Box { style: row_st, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                v.on_click(.SelectIdx { idx: i })
-                v.col("left", ui.Box { w: .Fill, gap: 2.0 }, |mut v| {
-                    let marker = if active { "> " } else { "  " }
-                    let cid = id_u64(c.patient_case.case_id.id())
-                    let pid = id_u64(c.patient_case.patient_id.id())
-                    v.text("line1", "${marker}Case #${cid}  |  Patient #${pid}  |  ${orvexa.domain.AgentLabel.display(c.agent_label)}", title_txt_st)
-                    let hr = c.patient_case.vitals.heart_rate.to_u64()
-                    let sys = c.patient_case.vitals.systolic_bp.to_u64()
-                    let dia = c.patient_case.vitals.diastolic_bp.to_u64()
-                    let spo2 = c.patient_case.vitals.spo2.to_u64()
-                    v.text("line2", "State: ${state_label(c.lifecycle.state)}  |  ${confidence_label(c.confidence)}  |  HR ${hr}  BP ${sys}/${dia}  SpO2 ${spo2}%", meta_txt_st)
-                })
-                ui.kit.badge(mut v, "state_badge", state_label(c.lifecycle.state), if c.lifecycle.state is .Released { .Ok } else if c.lifecycle.state is .Rejected { .Danger } else { .Warn }, .Dark)
+            v.row("sc", ui.Box { style: kst, w: .Hug, align: .Center }, |mut v| {
+                txt(mut v, "k", shortcut, 10.5, ui.FACE_MEDIUM, fg)
             })
         }
     })
+}
 
-    v.row("actions", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-        v.text("keys", "Keys: Up/Down or j/k select   Enter open case", sub_st)
-        ui.kit.button(mut v, "open_case", "Open Case", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .OpenSelected)
+priv fn card_style(mut v: ui.View<WorkstationMsg>, p: Pal) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+        pad: ui.Insets.all(16.0),
     })
 }
 
-priv fn draw_review_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, t: ui.Theme) {
+priv fn section_label(mut v: ui.View<WorkstationMsg>, key: str, s: str, p: Pal) {
+    txt(mut v, key, s, 11.0, ui.FACE_SEMIBOLD, p.muted)
+}
 
-    draw_safety_banner(mut v, t)
+/// Four-rung confidence ladder; the filled rung count and the label both carry the value.
+priv fn confidence_ladder(mut v: ui.View<WorkstationMsg>, key: str, band: orvexa.domain.ConfidenceBand, show_label: bool, short: bool, p: Pal) {
+    let n = confidence_rungs(band)
+    let col = confidence_color(band, p)
+    v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        v.row("bars", ui.Box { w: .Hug, gap: 3.0, align: .Center }, |mut v| {
+            for i in 0u64..4u64 {
+                let on = i < n
+                let st = v.style(ui.Style {
+                    bg: .Some(if on { col } else { p.raised }),
+                    border_w: if on { 0.0 } else { 1.0 },
+                    border: .Some(p.border),
+                    radius: 1.5,
+                })
+                v.row_ix(i, ui.Box { style: st, w: .Fixed(7.0), h: .Fixed(12.0) }, |mut _v| {})
+            }
+        })
+        if show_label {
+            txt(mut v, "lbl", if short { confidence_short(band) } else { confidence_label(band).to_owned() }, 12.0, ui.FACE_MEDIUM, col)
+        }
+    })
+}
 
-    let .Some(c) = selected_case_view(s) else {
-        v.text("empty", "No case selected.", ui.StyleId.none())
-        ui.kit.button(mut v, "back", "Back to Queue", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .BackToQueue)
-        return
+priv fn source_ok(mask: orvexa.domain.SourceMask, src: orvexa.domain.KnowledgeSource) -> bool {
+    let bit = match src {
+        .PubMed => orvexa.domain.SOURCE_BIT_PUBMED,
+        .OpenFda => orvexa.domain.SOURCE_BIT_OPENFDA,
+        .RxNorm => orvexa.domain.SOURCE_BIT_RXNORM,
+        .ModelEndpoint => orvexa.domain.SOURCE_BIT_MODEL,
+    }
+    orvexa.domain.SourceMask.has_bit(mask, bit)
+}
+
+priv const ALL_SOURCES: [orvexa.domain.KnowledgeSource; 4] = [.PubMed, .OpenFda, .RxNorm, .ModelEndpoint]
+
+priv fn source_letter(src: orvexa.domain.KnowledgeSource) -> str {
+    match src {
+        .PubMed => "P",
+        .OpenFda => "F",
+        .RxNorm => "R",
+        .ModelEndpoint => "M",
+    }
+}
+
+/// P / F / R / M strip: all four letters always render, so a failure can never hide by omission.
+priv fn source_strip(mut v: ui.View<WorkstationMsg>, key: str, mask: orvexa.domain.SourceMask, p: Pal) {
+    v.row(key, ui.Box { w: .Hug, gap: 7.0, align: .Center }, |mut v| {
+        for i in 0u64..4u64 {
+            let src = ALL_SOURCES[i]
+            let ok = source_ok(mask, src)
+            v.row_ix(i, ui.Box { w: .Hug, gap: 3.0, align: .Center }, |mut v| {
+                if ok {
+                    dot(mut v, "d", 8.0, .Some(p.released_fg), p.released_fg)
+                } else {
+                    dot(mut v, "d", 8.0, .None, p.missing_fg)
+                }
+                txt(mut v, "l", source_letter(src), 11.0, ui.FACE_SEMIBOLD, if ok { p.muted } else { p.missing_fg })
+            })
+        }
+    })
+}
+
+// Adult reference flags for at-a-glance triage. Display-only: never used for routing or scoring.
+// HR/BP/RR ranges are age-dependent in children, so those flags apply to adults (>= 18 y) only;
+// SpO2 < 94% and temperature flags are age-independent.
+priv fn is_adult(age_months: u64) -> bool { age_months >= 216u64 }
+priv fn hr_flag(hr: u64) -> bool { hr > 100u64 || hr < 50u64 }
+priv fn sbp_flag(sys: u64) -> bool { sys >= 140u64 || sys < 90u64 }
+priv fn spo2_flag(spo2: u64) -> bool { spo2 < 94u64 }
+priv fn rr_flag(rr: u64) -> bool { rr > 20u64 || rr < 10u64 }
+priv fn temp_flag(t10: u64) -> bool { t10 >= 380u64 || t10 < 355u64 }
+
+priv fn vital_inline(mut v: ui.View<WorkstationMsg>, key: str, label: str, value: str, flagged: bool, p: Pal) {
+    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }, |mut v| {
+        txt(mut v, "l", label, 11.5, ui.FACE_REGULAR, p.muted)
+        txt(mut v, "v", value, 12.5, ui.FACE_SEMIBOLD, if flagged { p.degraded_fg } else { p.text })
+    })
+}
+
+priv struct Vital {
+    label: str,
+    value: str,
+    unit: str,
+    flagged: bool,
+    high: bool,
+}
+
+priv fn vital_tile(mut v: ui.View<WorkstationMsg>, key: str, vt: Vital, p: Pal) {
+    let label = vt.label
+    let value = vt.value
+    let unit = vt.unit
+    let flagged = vt.flagged
+    let vt_high = vt.high
+    let st = v.style(ui.Style {
+        bg: .Some(if flagged { p.degraded_bg } else { p.raised }),
+        border_w: 1.0,
+        border: .Some(if flagged { ui.Color.mix_srgb(p.degraded_bg, p.degraded_fg, 0.5) } else { p.border }),
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    v.col(key, ui.Box { style: st, w: .Fill, gap: 2.0 }, |mut v| {
+        v.row("top", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.row("lu", ui.Box { w: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                txt(mut v, "l", label, 11.0, ui.FACE_SEMIBOLD, if flagged { p.degraded_fg } else { p.muted })
+                txt(mut v, "u", unit, 10.5, ui.FACE_REGULAR, p.muted)
+            })
+            if flagged {
+                txt(mut v, "f", if vt_high { "HIGH" } else { "LOW" }, 10.0, ui.FACE_SEMIBOLD, p.degraded_fg)
+            }
+        })
+        txt(mut v, "v", value, 20.0, ui.FACE_SEMIBOLD, if flagged { p.degraded_fg } else { p.text })
+    })
+}
+
+priv fn vitals_grid(mut v: ui.View<WorkstationMsg>, key: str, c: WorkstationCase, wide: bool, p: Pal) {
+    let vt = c.patient_case.vitals
+    let hr = vt.heart_rate.to_u64()
+    let sys = vt.systolic_bp.to_u64()
+    let dia = vt.diastolic_bp.to_u64()
+    let spo2 = vt.spo2.to_u64()
+    let rr = vt.resp_rate.to_u64()
+    let t10 = vt.temp_tenths_c.to_u64()
+    let m = c.patient_case.age_months.to_u64()
+    let adult = is_adult(m)
+    // Wide panes: 3 tiles per row; narrow preview: 2 per row so values never wrap.
+    let per_row: u64 = if wide { 3u64 } else { 2u64 }
+    v.col(key, ui.Box { gap: 8.0 }, |mut v| {
+        for r in 0u64..(6u64 / per_row) {
+            v.row_ix(r, ui.Box { gap: 8.0 }, |mut v| {
+                for k in 0u64..per_row {
+                    let idx = r * per_row + k
+                    if idx == 0u64 {
+                        vital_tile(mut v, "hr", Vital { label: "HR", value: "${hr}", unit: "bpm", flagged: adult && hr_flag(hr), high: hr > 100u64 }, p)
+                    }
+                    else if idx == 1u64 {
+                        vital_tile(mut v, "bp", Vital { label: "BP", value: "${sys}/${dia}", unit: "mmHg", flagged: adult && sbp_flag(sys), high: sys >= 140u64 }, p)
+                    }
+                    else if idx == 2u64 {
+                        vital_tile(mut v, "spo2", Vital { label: "SpO2", value: "${spo2}", unit: "%", flagged: spo2_flag(spo2), high: false }, p)
+                    }
+                    else if idx == 3u64 {
+                        vital_tile(mut v, "rr", Vital { label: "RR", value: "${rr}", unit: "/min", flagged: adult && rr_flag(rr), high: rr > 20u64 }, p)
+                    }
+                    else if idx == 4u64 {
+                        vital_tile(mut v, "temp", Vital { label: "TEMP", value: "${t10 / 10u64}.${t10 % 10u64}", unit: "°C", flagged: temp_flag(t10), high: t10 >= 380u64 }, p)
+                    }
+                    else if idx == 5u64 {
+                        vital_tile(mut v, "age", Vital { label: "AGE", value: if m < 24u64 { "${m}" } else { "${m / 12u64}" }, unit: if m < 24u64 { "months" } else { "years" }, flagged: false, high: false }, p)
+                    }
+                }
+            })
+        }
+        if !adult {
+            txt(mut v, "peds", "Paediatric patient: adult HR / BP / RR ranges are not applied. Use age-specific norms.", 11.5, ui.FACE_REGULAR, p.muted)
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shell
+// ---------------------------------------------------------------------------
+
+priv fn draw_app_bar(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p: Pal) {
+    let bar = v.style(ui.Style {
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 8.0,
+        pad: ui.Insets.xy(16.0, 10.0),
+    })
+    v.row("app_bar", ui.Box { style: bar, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.row("brand", ui.Box { w: .Hug, gap: 10.0, align: .Center }, |mut v| {
+            let mark = v.style(ui.Style { bg: .Some(p.primary), radius: 6.0 })
+            v.row("mark", ui.Box { style: mark, w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center }, |mut v| {
+                txt(mut v, "o", "O", 14.0, ui.FACE_SEMIBOLD, p.on_primary)
+            })
+            v.col("names", ui.Box { w: .Hug, gap: 0.0 }, |mut v| {
+                txt(mut v, "n", "Orvexa", 15.0, ui.FACE_SEMIBOLD, p.text)
+                txt(mut v, "s", "Orvexa Physician Workstation · decision support", 11.0, ui.FACE_REGULAR, p.muted)
+            })
+        })
+        draw_stepper(s, mut v, p)
+        v.row("chips", ui.Box { w: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            let tenant_u: u64 = match s.cases.get_view(0u64) {
+                .Some(c) => id_u64(c.patient_case.tenant_id.id()),
+                .None => 0u64,
+            }
+            pill(mut v, "tenant", "Tenant ${tenant_u}", p.muted, p.raised)
+            pill(mut v, "clin", "Clinician #${id_u64(s.clinician_id.id())} · signer", p.text, p.raised)
+            btn(mut v, "theme", if s.light_theme { "Dark" } else { "Light" }, "t", .Secondary, true, .ToggleTheme, p)
+        })
+    })
+}
+
+priv fn draw_stepper(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p: Pal) {
+    let cur: u64 = match s.screen {
+        .Queue => 0u64,
+        .Review => 1u64,
+        .SignOff => 2u64,
+    }
+    let names: [str; 3] = ["Queue", "Review", "Sign-off"]
+    v.row("stepper", ui.Box { w: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        for i in 0u64..3u64 {
+            let active = i == cur
+            let done = i < cur
+            let st = v.style(ui.Style {
+                bg: .Some(if active { p.primary } else { p.surface }),
+                border_w: if active { 0.0 } else { 1.0 },
+                border: .Some(if done { p.border_strong } else { p.border }),
+                radius: 12.0,
+                pad: ui.Insets.xy(10.0, 3.0),
+            })
+            v.row_ix(i, ui.Box { style: st, w: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                let fg = if active { p.on_primary } else if done { p.text } else { p.muted }
+                txt(mut v, "n", "${i + 1u64}", 11.0, ui.FACE_SEMIBOLD, fg)
+                txt(mut v, "l", names[i], 12.0, ui.FACE_MEDIUM, fg)
+            })
+            if i < 2u64 {
+                let line = v.style(ui.Style { bg: .Some(p.border) })
+                v.row("sep_${i}", ui.Box { style: line, w: .Fixed(18.0), h: .Fixed(1.0) }, |mut _v| {})
+            }
+        }
+    })
+}
+
+/// Sticky decision-support banner on every pre-signature screen (THREAT_MODEL §4.2).
+priv fn draw_safety_banner(mut v: ui.View<WorkstationMsg>, p: Pal) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.review_bg),
+        border_w: 1.0,
+        border: .Some(ui.Color.mix_srgb(p.review_bg, p.review_fg, 0.5)),
+        radius: 8.0,
+        pad: ui.Insets.xy(0.0, 0.0),
+        clip_children: true,
+    })
+    v.row("safety_banner", ui.Box { style: st, gap: 12.0, align: .Center }, |mut v| {
+        let bar = v.style(ui.Style { bg: .Some(p.review_fg) })
+        v.row("bar", ui.Box { style: bar, w: .Fixed(5.0), h: .Fixed(40.0) }, |mut _v| {})
+        v.row("body", ui.Box { gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            txt(mut v, "banner_text", REVIEW_BANNER_TEXT, 13.0, ui.FACE_SEMIBOLD, p.review_fg)
+            txt(mut v, "sub", "Not a diagnosis · the clinical decision is yours   ", 12.0, ui.FACE_REGULAR, p.review_fg)
+        })
+    })
+}
+
+/// Read-only banner for signed/released records (teal = locked, never green = "correct").
+priv fn draw_locked_banner(mut v: ui.View<WorkstationMsg>, p: Pal) {
+    let st = v.style(ui.Style {
+        bg: .Some(p.released_bg),
+        border_w: 1.0,
+        border: .Some(ui.Color.mix_srgb(p.released_bg, p.released_fg, 0.5)),
+        radius: 8.0,
+        clip_children: true,
+    })
+    v.row("locked_banner", ui.Box { style: st, gap: 12.0, align: .Center }, |mut v| {
+        let bar = v.style(ui.Style { bg: .Some(p.released_fg) })
+        v.row("bar", ui.Box { style: bar, w: .Fixed(5.0), h: .Fixed(40.0) }, |mut _v| {})
+        v.row("body", ui.Box { gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            txt(mut v, "t", "SIGNED RECORD · READ ONLY", 13.0, ui.FACE_SEMIBOLD, p.released_fg)
+            txt(mut v, "s", "Corrections require an addendum case   ", 12.0, ui.FACE_REGULAR, p.released_fg)
+        })
+    })
+}
+
+priv fn draw_footer_hints(mut v: ui.View<WorkstationMsg>, s: WorkstationState, p: Pal) {
+    v.row("hints", ui.Box { gap: 18.0, align: .Center }, |mut v| {
+        match s.screen {
+            .Queue => {
+                hint(mut v, "h1", "Up/Down · j/k", "select", p)
+                hint(mut v, "h3", "Enter", "open case", p)
+            }
+            .Review if selected_locked(s) => {
+                hint(mut v, "h1", "Esc", "back to queue", p)
+            }
+            .SignOff if selected_locked(s) => {
+                hint(mut v, "h1", "Enter / Esc", "return to queue", p)
+            }
+            .Review => {
+                hint(mut v, "h1", "Enter", "review & sign", p)
+                hint(mut v, "h2", "e", "amend note", p)
+                hint(mut v, "h3", "r", "reject & re-route", p)
+                hint(mut v, "h4", "Esc", "back to queue", p)
+            }
+            .SignOff => {
+                hint(mut v, "h1", "Space", "attest", p)
+                hint(mut v, "h2", "Enter", "sign & release", p)
+                hint(mut v, "h3", "Esc", "back to review", p)
+            }
+        }
+        hint(mut v, "ht", "t", "theme", p)
+        v.row("spacer", ui.Box { w: .Fill }, |mut _v| {})
+        txt(mut v, "status", s.status_banner, 12.0, ui.FACE_REGULAR, p.muted)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Screen 1 — Case Queue. Privacy by default: no complaint or note text is rendered here.
+// ---------------------------------------------------------------------------
+
+priv const COL_CASE: f32 = 120.0
+priv const COL_STATE: f32 = 160.0
+priv const COL_CONF: f32 = 120.0
+priv const COL_SRC: f32 = 122.0
+
+priv fn draw_queue_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p: Pal) {
+    let n = s.cases.len()
+    let awaiting: u64 = 0u64
+    for i in 0u64..n {
+        if s.cases.get_view(i) is .Some(c) {
+            if c.lifecycle.state is .InReview || c.lifecycle.state is .Synthesized {
+                awaiting += 1u64
+            }
+        }
     }
 
-    let hdr_st = v.style(ui.Style {
-        font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD),
-        color: .Some(t.text),
+    v.row("title_row", ui.Box { gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.row("left", ui.Box { w: .Hug, gap: 12.0, align: .Center }, |mut v| {
+            txt(mut v, "title", "Case Queue", 22.0, ui.FACE_SEMIBOLD, p.text)
+            pill(mut v, "count", "${n} cases", p.muted, p.raised)
+            if awaiting > 0u64 {
+                pill(mut v, "awaiting", "${awaiting} awaiting review", p.review_fg, p.review_bg)
+            }
+        })
+        btn(mut v, "open_case", "Open Case", "Enter", .Primary, n > 0u64, .OpenSelected, p)
     })
-    let lbl_st = v.style(ui.Style {
-        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
-        color: .Some(t.muted),
+
+    v.row("content", ui.Box { h: .Fill, gap: 14.0 }, |mut v| {
+        let card = card_style(mut v, p)
+        v.col("queue_list", ui.Box { style: card, w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(8.0) }, |mut v| {
+            v.row("thead", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 8.0) }, |mut v| {
+                v.row("c1", ui.Box { w: .Fixed(COL_CASE) }, |mut v| { section_label(mut v, "t", "CASE", p) })
+                v.row("c2", ui.Box { w: .Fill }, |mut v| { section_label(mut v, "t", "SPECIALIST AGENT", p) })
+                v.row("c3", ui.Box { w: .Fixed(COL_STATE) }, |mut v| { section_label(mut v, "t", "STATE", p) })
+                v.row("c4", ui.Box { w: .Fixed(COL_CONF) }, |mut v| { section_label(mut v, "t", "CONFIDENCE", p) })
+                v.row("c5", ui.Box { w: .Fixed(COL_SRC) }, |mut v| { section_label(mut v, "t", "SOURCES", p) })
+            })
+            for i in 0u64..n {
+                let .Some(c) = s.cases.get_view(i) else { continue }
+                let active = i == s.selected_idx
+                let base = if active { p.raised } else { p.surface }
+                let row_st = v.style(ui.Style {
+                    bg: .Some(base),
+                    hover_bg: .Some(ui.Color.mix_srgb(base, p.text, 0.05)),
+                    border_w: 1.0,
+                    border: .Some(if active { p.primary } else { p.surface }),
+                    radius: 6.0,
+                    clip_children: true,
+                })
+                v.row_ix(i, ui.Box { style: row_st, gap: 0.0, align: .Center }, |mut v| {
+                    v.on_click(.SelectIdx { idx: i })
+                    let accent = v.style(ui.Style { bg: .Some(if active { p.primary } else { base }) })
+                    v.row("accent", ui.Box { style: accent, w: .Fixed(4.0), h: .Fixed(58.0) }, |mut _v| {})
+                    v.row("cells", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }, |mut v| {
+                        let cid = id_u64(c.patient_case.case_id.id())
+                        let pid = id_u64(c.patient_case.patient_id.id())
+                        v.col("c1", ui.Box { w: .Fixed(COL_CASE), gap: 2.0 }, |mut v| {
+                            txt(mut v, "id", "Case #${cid}", 14.0, ui.FACE_SEMIBOLD, p.text)
+                            txt(mut v, "pt", "Patient #${pid}", 11.5, ui.FACE_REGULAR, p.muted)
+                        })
+                        v.col("c2", ui.Box { w: .Fill, gap: 5.0 }, |mut v| {
+                            agent_chip(mut v, "agent", orvexa.domain.AgentLabel.display(c.agent_label).to_owned(), p)
+                            let vt = c.patient_case.vitals
+                            v.row("vitals", ui.Box { w: .Hug, gap: 12.0, align: .Center }, |mut v| {
+                                let adult = is_adult(c.patient_case.age_months.to_u64())
+                                vital_inline(mut v, "hr", "HR", "${vt.heart_rate.to_u64()}", adult && hr_flag(vt.heart_rate.to_u64()), p)
+                                vital_inline(mut v, "bp", "BP", "${vt.systolic_bp.to_u64()}/${vt.diastolic_bp.to_u64()}", adult && sbp_flag(vt.systolic_bp.to_u64()), p)
+                                vital_inline(mut v, "spo2", "SpO2", "${vt.spo2.to_u64()}%", spo2_flag(vt.spo2.to_u64()), p)
+                            })
+                        })
+                        let (lbl, fg, bg) = state_tone(c.lifecycle.state, p)
+                        v.row("c3", ui.Box { w: .Fixed(COL_STATE) }, |mut v| { pill(mut v, "state_badge", lbl, fg, bg) })
+                        v.row("c4", ui.Box { w: .Fixed(COL_CONF) }, |mut v| { confidence_ladder(mut v, "conf", c.confidence, true, true, p) })
+                        v.row("c5", ui.Box { w: .Fixed(COL_SRC) }, |mut v| { source_strip(mut v, "src", c.source_mask, p) })
+                    })
+                })
+            }
+            if n == 0u64 {
+                v.col("empty", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.all(32.0) }, |mut v| {
+                    txt(mut v, "t", "Queue is empty", 15.0, ui.FACE_SEMIBOLD, p.text)
+                    txt(mut v, "s", "New intakes appear here once routed to a specialist agent.", 12.5, ui.FACE_REGULAR, p.muted)
+                })
+            }
+        })
+
+        if s.cases.get_view(s.selected_idx) is .Some(c) {
+            draw_queue_preview(c, mut v, p)
+        }
     })
-    let body_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
-        color: .Some(t.text),
+
+    draw_footer_hints(mut v, s, p)
+}
+
+priv fn draw_queue_preview(c: WorkstationCase, mut v: ui.View<WorkstationMsg>, p: Pal) {
+    let card = card_style(mut v, p)
+    v.col("preview", ui.Box { style: card, w: .Fixed(360.0), h: .Fill, gap: 12.0 }, |mut v| {
+        let cid = id_u64(c.patient_case.case_id.id())
+        v.row("hdr", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.col("t", ui.Box { w: .Hug, gap: 2.0 }, |mut v| {
+                section_label(mut v, "k", "SELECTED CASE", p)
+                txt(mut v, "id", "Case #${cid}", 18.0, ui.FACE_SEMIBOLD, p.text)
+            })
+            let (lbl, fg, bg) = state_tone(c.lifecycle.state, p)
+            pill(mut v, "st", lbl, fg, bg)
+        })
+        agent_chip(mut v, "agent", orvexa.domain.AgentLabel.display(c.agent_label).to_owned(), p)
+
+        v.col("conf", ui.Box { gap: 6.0 }, |mut v| {
+            section_label(mut v, "k", "CONFIDENCE", p)
+            confidence_ladder(mut v, "ladder", c.confidence, true, false, p)
+        })
+
+        v.col("sources", ui.Box { gap: 6.0 }, |mut v| {
+            section_label(mut v, "k", "EVIDENCE SOURCES", p)
+            for i in 0u64..4u64 {
+                let src = ALL_SOURCES[i]
+                let ok = source_ok(c.source_mask, src)
+                v.row_ix(i, ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    v.row("n", ui.Box { w: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        if ok { dot(mut v, "d", 8.0, .Some(p.released_fg), p.released_fg) } else { dot(mut v, "d", 8.0, .None, p.missing_fg) }
+                        txt(mut v, "s", source_label(src).to_owned(), 12.5, ui.FACE_MEDIUM, p.text)
+                    })
+                    txt(mut v, "r", if ok { "responded" } else { "unavailable · no records shown" }, 12.0, ui.FACE_REGULAR, if ok { p.muted } else { p.missing_fg })
+                })
+            }
+        })
+
+        v.col("vitals", ui.Box { gap: 6.0 }, |mut v| {
+            section_label(mut v, "k", "VITALS", p)
+            vitals_grid(mut v, "grid", c, false, p)
+        })
+
+        let note = v.style(ui.Style { bg: .Some(p.raised), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0) })
+        v.row("privacy", ui.Box { style: note }, |mut v| {
+            txt(mut v, "t", "Clinical notes stay hidden in the queue. Open the case to view them.", 11.5, ui.FACE_REGULAR, p.muted)
+        })
     })
-    let panel_st = v.style(ui.Style {
-        bg: .Some(t.surface),
-        border_w: 1.0,
-        border: .Some(t.border),
-        radius: 6.0,
-        pad: ui.Insets.all(12.0),
-    })
+}
+
+// ---------------------------------------------------------------------------
+// Screen 2 — Single-case review
+// ---------------------------------------------------------------------------
+
+priv fn draw_review_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p: Pal) {
+    if !selected_locked(s) {
+        draw_safety_banner(mut v, p)
+    } else {
+        draw_locked_banner(mut v, p)
+    }
+
+    let .Some(c) = selected_case_view(s) else {
+        txt(mut v, "empty", "No case selected.", 14.0, ui.FACE_REGULAR, p.muted)
+        btn(mut v, "back", "Back to Queue", "Esc", .Secondary, true, .BackToQueue, p)
+        return
+    }
 
     let cid = id_u64(c.patient_case.case_id.id())
     let pid = id_u64(c.patient_case.patient_id.id())
-    let age_yrs = c.patient_case.age_months.to_u64() / 12u64
-
-    v.row("case_hdr", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-        v.text("title", "Case #${cid} — Single-Case Review", hdr_st)
-        v.row("badges", ui.Box { w: .Hug, gap: 6.0, align: .Center }, |mut v| {
-            ui.kit.badge(mut v, "agent_badge", orvexa.domain.AgentLabel.display(c.agent_label).to_owned(), .Neutral, .Dark)
-            ui.kit.badge(mut v, "conf_badge", confidence_label(c.confidence).to_owned(), confidence_tone(c.confidence), .Dark)
-            ui.kit.badge(mut v, "st_badge", state_label(c.lifecycle.state).to_owned(), if c.lifecycle.state is .Released { .Ok } else if c.lifecycle.state is .Rejected { .Danger } else { .Warn }, .Dark)
-        })
-    })
-
-    v.col("patient_box", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
-        let vt = c.patient_case.vitals
-        let t_whole = vt.temp_tenths_c.to_u64() / 10u64
-        let t_frac = vt.temp_tenths_c.to_u64() % 10u64
-        v.text("meta", "Patient #${pid}  |  Age: ${age_yrs}y (${c.patient_case.age_months.to_u64()}m)  |  HR ${vt.heart_rate.to_u64()}  BP ${vt.systolic_bp.to_u64()}/${vt.diastolic_bp.to_u64()}  SpO2 ${vt.spo2.to_u64()}%  RR ${vt.resp_rate.to_u64()}  Temp ${t_whole}.${t_frac}C", body_st)
-        v.text("complaint_lbl", "Chief Complaint & Triage Notes (Clinician View)", lbl_st)
-        v.text("complaint", orvexa.domain.PhiText.expose_view(c.patient_case.chief_complaint).to_owned(), body_st)
-        v.text("notes", orvexa.domain.PhiText.expose_view(c.patient_case.clinical_notes).to_owned(), lbl_st)
-    })
-
-    v.col("assessment_box", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
-        v.text("agent_lbl", "Decision-Support Synthesis (${orvexa.domain.AgentLabel.display(c.agent_label)})", lbl_st)
-        let summary_view: view str = match c.lifecycle.assessment {
-            .Some(a) => orvexa.domain.PhiText.expose_view(a.summary),
-            .None => "No synthesized assessment available.",
-        }
-        v.text("summary", summary_view.to_owned(), body_st)
-        v.text("sources_lbl", "Evidence Retrieval: ${c.retrieval_status}", lbl_st)
-        let cn = c.citations.len()
-        for j in 0u64..cn {
-            if c.citations.get_view(j) is .Some(cit) {
-                v.text("cite_${j}", format_citation_line(cit), body_st)
-            }
-        }
-    })
-
-    v.col("amend_box", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
-        v.row("amend_hdr", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            v.text("amend_lbl", "Clinician Amendment Note (optional before signing)", lbl_st)
-            ui.kit.button(mut v, "toggle_edit", if s.editing_note { "Done Editing" } else { "Edit Note [e]" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ToggleEditNote)
-        })
-        if s.editing_note {
-            v.field("amend_field", "Amendment", s.amend_note, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), font: .Some(ui.Font.body()) }, |move text| .SetAmendNote { text: move text })
-        } else {
-            let preview = if s.amend_note.is_empty() { "(none — press e or Edit Note to amend)" } else { s.amend_note }
-            v.text("amend_preview", preview, body_st)
-        }
-    })
-
     let is_locked = c.lifecycle.state.is_signed_or_released()
+
+    v.row("case_hdr", ui.Box { gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.col("t", ui.Box { w: .Hug, gap: 2.0 }, |mut v| {
+            txt(mut v, "title", "Case #${cid} — Single-Case Review", 20.0, ui.FACE_SEMIBOLD, p.text)
+            txt(mut v, "sub", "Patient #${pid}", 12.0, ui.FACE_REGULAR, p.muted)
+        })
+        v.row("badges", ui.Box { w: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            agent_chip(mut v, "agent_badge", orvexa.domain.AgentLabel.display(c.agent_label).to_owned(), p)
+            confidence_ladder(mut v, "conf_badge", c.confidence, true, false, p)
+            let (lbl, fg, bg) = state_tone(c.lifecycle.state, p)
+            pill(mut v, "st_badge", lbl, fg, bg)
+        })
+    })
+
+    v.row("panes", ui.Box { h: .Fill, gap: 14.0 }, |mut v| {
+        let card = card_style(mut v, p)
+        v.col("left", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }, |mut v| {
+            v.col("patient_box", ui.Box { style: card, gap: 10.0 }, |mut v| {
+                section_label(mut v, "k", "VITALS", p)
+                vitals_grid(mut v, "grid", c, true, p)
+                section_label(mut v, "complaint_lbl", "CHIEF COMPLAINT", p)
+                txt(mut v, "complaint", orvexa.domain.PhiText.expose_view(c.patient_case.chief_complaint).to_owned(), 14.0, ui.FACE_MEDIUM, p.text)
+                section_label(mut v, "notes_lbl", "TRIAGE NOTES", p)
+                txt(mut v, "notes", orvexa.domain.PhiText.expose_view(c.patient_case.clinical_notes).to_owned(), 13.0, ui.FACE_REGULAR, p.muted)
+            })
+            v.col("amend_box", ui.Box { style: card, gap: 8.0 }, |mut v| {
+                v.row("amend_hdr", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    section_label(mut v, "amend_lbl", "CLINICIAN AMENDMENT · OPTIONAL BEFORE SIGNING", p)
+                    if !is_locked {
+                        btn(mut v, "toggle_edit", if s.editing_note { "Done" } else { "Edit note" }, if s.editing_note { "Enter" } else { "e" }, .Secondary, true, .ToggleEditNote, p)
+                    }
+                })
+                if s.editing_note {
+                    v.field("amend_field", "Amendment", s.amend_note, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), font: .Some(ui.Font.body()) }, |move text| .SetAmendNote { text: move text })
+                } else {
+                    let empty = s.amend_note.is_empty()
+                    txt(mut v, "amend_preview", if empty && is_locked { "No amendment was recorded." } else if empty { "No amendment. Press e to add one." } else { s.amend_note }, 13.0, ui.FACE_REGULAR, if empty { p.muted } else { p.text })
+                }
+            })
+        })
+
+        v.col("right", ui.Box { w: .Fixed(470.0), h: .Fill, gap: 14.0 }, |mut v| {
+            v.col("assessment_box", ui.Box { style: card, gap: 8.0 }, |mut v| {
+                v.row("h", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    section_label(mut v, "agent_lbl", "DECISION-SUPPORT SYNTHESIS", p)
+                    if is_locked {
+                        pill(mut v, "attested", "Attested by signing clinician", p.released_fg, p.released_bg)
+                    } else {
+                        pill(mut v, "unverified", "Model text · unverified", p.review_fg, p.review_bg)
+                    }
+                })
+                let summary_view: view str = match c.lifecycle.assessment {
+                    .Some(a) => orvexa.domain.PhiText.expose_view(a.summary),
+                    .None => "No synthesized assessment available.",
+                }
+                txt(mut v, "summary", summary_view.to_owned(), 13.5, ui.FACE_REGULAR, p.text)
+            })
+            v.col("evidence_box", ui.Box { style: card, gap: 8.0 }, |mut v| {
+                v.row("h", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    section_label(mut v, "sources_lbl", "RETRIEVED EVIDENCE", p)
+                    source_strip(mut v, "strip", c.source_mask, p)
+                })
+                txt(mut v, "status", c.retrieval_status, 12.0, ui.FACE_REGULAR, p.muted)
+                let cn = c.citations.len()
+                for j in 0u64..cn {
+                    if c.citations.get_view(j) is .Some(cit) {
+                        let row = v.style(ui.Style { bg: .Some(p.raised), radius: 5.0, pad: ui.Insets.xy(10.0, 6.0) })
+                        v.row_ix(j, ui.Box { style: row, gap: 8.0, align: .Center }, |mut v| {
+                            txt(mut v, "n", "[${j + 1u64}]", 11.5, ui.FACE_SEMIBOLD, p.muted)
+                            txt(mut v, "cite_${j}", format_citation_line(cit), 12.5, ui.FACE_MEDIUM, p.text)
+                        })
+                    }
+                }
+                for i in 0u64..3u64 {
+                    let src = ALL_SOURCES[i]
+                    if !source_ok(c.source_mask, src) {
+                        let row = v.style(ui.Style {
+                            bg: .Some(p.missing_bg),
+                            border_w: 1.0,
+                            border: .Some(ui.Color.mix_srgb(p.missing_bg, p.missing_fg, 0.5)),
+                            radius: 5.0,
+                            pad: ui.Insets.xy(10.0, 6.0),
+                        })
+                        v.row("miss_${i}", ui.Box { style: row, gap: 8.0, align: .Center }, |mut v| {
+                            dot(mut v, "d", 8.0, .None, p.missing_fg)
+                            txt(mut v, "t", "${source_label(src)} did not respond. No records from it are shown.", 12.0, ui.FACE_MEDIUM, p.missing_fg)
+                        })
+                    }
+                }
+            })
+        })
+    })
+
     v.row("actions", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
         v.row("left_btns", ui.Box { w: .Hug, gap: 8.0, align: .Center }, |mut v| {
-            ui.kit.button(mut v, "back_btn", "Back [Esc]", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, .Dark, .BackToQueue)
+            btn(mut v, "back_btn", "Back", "Esc", .Secondary, true, .BackToQueue, p)
             if !is_locked {
-                ui.kit.button(mut v, "reject_btn", "Reject [r]", ui.kit.ButtonStyle { kind: .Danger, size: .Md }, .Dark, .RejectCase)
+                btn(mut v, "reject_btn", "Reject & re-route", "r", .Danger, true, .RejectCase, p)
             }
         })
         if is_locked {
-            v.text("locked_msg", "Case already ${state_label(c.lifecycle.state)} (immutable).", lbl_st)
+            pill(mut v, "locked_msg", "${state_label(c.lifecycle.state)} · immutable record", p.released_fg, p.released_bg)
         } else {
-            ui.kit.button(mut v, "review_sign_btn", "Review & Sign", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .BeginSignOff)
+            btn(mut v, "review_sign_btn", "Review & Sign", "Enter", .Primary, true, .BeginSignOff, p)
         }
+    })
+    draw_footer_hints(mut v, s, p)
+}
+
+// ---------------------------------------------------------------------------
+// Screen 3 — Sign-off airlock
+// ---------------------------------------------------------------------------
+
+priv fn kv_row(mut v: ui.View<WorkstationMsg>, key: str, k: str, val: str, p: Pal) {
+    v.row(key, ui.Box { gap: 12.0, align: .Center }, |mut v| {
+        v.row("k", ui.Box { w: .Fixed(170.0) }, |mut v| { txt(mut v, "t", k, 12.0, ui.FACE_MEDIUM, p.muted) })
+        txt(mut v, "v", val, 13.5, ui.FACE_SEMIBOLD, p.text)
     })
 }
 
-priv fn draw_signoff_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, t: ui.Theme) {
-
-    draw_safety_banner(mut v, t)
-
+priv fn draw_signoff_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p: Pal) {
     let .Some(c) = selected_case_view(s) else {
-        v.text("empty", "No case selected.", ui.StyleId.none())
-        ui.kit.button(mut v, "back", "Back to Queue", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .BackToQueue)
+        txt(mut v, "empty", "No case selected.", 14.0, ui.FACE_REGULAR, p.muted)
+        btn(mut v, "back", "Back to Queue", "Esc", .Secondary, true, .BackToQueue, p)
         return
     }
-
-    let hdr_st = v.style(ui.Style {
-        font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD),
-        color: .Some(t.text),
-    })
-    let lbl_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
-        color: .Some(t.muted),
-    })
-    let body_st = v.style(ui.Style {
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
-        color: .Some(t.text),
-    })
-    let panel_st = v.style(ui.Style {
-        bg: .Some(t.surface),
-        border_w: 1.0,
-        border: .Some(t.border),
-        radius: 6.0,
-        pad: ui.Insets.all(14.0),
-    })
+    let released = c.lifecycle.state is .Released
+    if !released {
+        draw_safety_banner(mut v, p)
+    }
 
     let cid = id_u64(c.patient_case.case_id.id())
     let clin_u = id_u64(s.clinician_id.id())
     let decision_txt = if s.amend_note.trim().is_empty() { "Accepted" } else { "EditedAndAccepted" }
-    let released = c.lifecycle.state is .Released
 
-    v.text("title", "Case #${cid} — Clinician Sign-Off & Release", hdr_st)
+    txt(mut v, "title", "Case #${cid} — Clinician Sign-Off & Release", 20.0, ui.FACE_SEMIBOLD, p.text)
 
-    v.col("sign_card", ui.Box { style: panel_st, gap: 8.0 }, |mut v| {
-        v.text("agent_line", "Specialist Agent: ${orvexa.domain.AgentLabel.display(c.agent_label)}  |  ${confidence_label(c.confidence)}", body_st)
-        v.text("clinician_line", "Signing Clinician: #${clin_u}  |  Decision: ${decision_txt}  |  State: ${state_label(c.lifecycle.state)}", body_st)
-        if !s.amend_note.trim().is_empty() {
-            v.text("amend_line", "Amended Note: ${s.amend_note}", body_st)
-        }
-        v.text("airlock_note", "Airlock Rule: Assessments cannot reach Released without an explicit clinician signature.", lbl_st)
+    v.row("body", ui.Box { h: .Fill, gap: 14.0 }, |mut v| {
+        let card = card_style(mut v, p)
+        v.col("sign_card", ui.Box { style: card, w: .Fill, gap: 12.0 }, |mut v| {
+            section_label(mut v, "k", "WHAT YOU ARE SIGNING", p)
+            kv_row(mut v, "agent_line", "Specialist agent", orvexa.domain.AgentLabel.display(c.agent_label).to_owned(), p)
+            v.row("conf_line", ui.Box { gap: 12.0, align: .Center }, |mut v| {
+                v.row("k", ui.Box { w: .Fixed(170.0) }, |mut v| { txt(mut v, "t", "Confidence", 12.0, ui.FACE_MEDIUM, p.muted) })
+                confidence_ladder(mut v, "ladder", c.confidence, true, false, p)
+            })
+            kv_row(mut v, "clinician_line", "Signing clinician", "Clinician #${clin_u}", p)
+            kv_row(mut v, "decision_line", "Decision", decision_txt, p)
+            if !s.amend_note.trim().is_empty() {
+                kv_row(mut v, "amend_line", "Amendment", s.amend_note, p)
+            }
 
-        let toggle_bg = if s.attestation_confirmed { ui.Color.from_rgb(0x14532du32, 1.0) } else { t.bg }
-        let toggle_border = if s.attestation_confirmed { ui.Color.from_rgb(0x22c55eu32, 1.0) } else { t.border }
-        let toggle_st = v.style(ui.Style {
-            bg: .Some(toggle_bg),
-            border_w: 1.0,
-            border: .Some(toggle_border),
-            radius: 4.0,
-            pad: ui.Insets.xy(10.0, 8.0),
+            let missing: str = ""
+            for i in 0u64..3u64 {
+                if !source_ok(c.source_mask, ALL_SOURCES[i]) {
+                    if !missing.is_empty() { missing.push(", ") }
+                    missing.push(source_label(ALL_SOURCES[i]))
+                }
+            }
+            if !missing.is_empty() && !released {
+                let warn = v.style(ui.Style {
+                    bg: .Some(p.degraded_bg),
+                    border_w: 1.0,
+                    border: .Some(ui.Color.mix_srgb(p.degraded_bg, p.degraded_fg, 0.5)),
+                    radius: 6.0,
+                    pad: ui.Insets.xy(12.0, 10.0),
+                })
+                v.col("degraded", ui.Box { style: warn, gap: 3.0 }, |mut v| {
+                    txt(mut v, "t", "Evidence incomplete: ${missing} did not respond", 13.0, ui.FACE_SEMIBOLD, p.degraded_fg)
+                    txt(mut v, "s", "Data from those sources is not verified for this assessment. Your attestation covers this.", 12.0, ui.FACE_REGULAR, p.degraded_fg)
+                })
+            }
+
+            if released {
+                let lock = v.style(ui.Style {
+                    bg: .Some(p.released_bg),
+                    border_w: 2.0,
+                    border: .Some(p.released_fg),
+                    radius: 8.0,
+                    pad: ui.Insets.xy(14.0, 12.0),
+                })
+                v.col("locked", ui.Box { style: lock, gap: 4.0 }, |mut v| {
+                    txt(mut v, "t", "Released · locked record", 15.0, ui.FACE_SEMIBOLD, p.released_fg)
+                    txt(mut v, "s", "Signed and immutable. To correct it, create an addendum case.", 12.5, ui.FACE_REGULAR, p.released_fg)
+                })
+            } else {
+                let on = s.attestation_confirmed
+                let att = v.style(ui.Style {
+                    bg: .Some(if on { ui.Color.mix_srgb(p.surface, p.primary, 0.12) } else { p.surface }),
+                    hover_bg: .Some(ui.Color.mix_srgb(p.surface, p.primary, 0.08)),
+                    border_w: if on { 2.0 } else { 1.0 },
+                    border: .Some(if on { p.primary } else { p.border_strong }),
+                    radius: 8.0,
+                    pad: ui.Insets.xy(14.0, 12.0),
+                })
+                v.row("attest_row", ui.Box { style: att, gap: 12.0, align: .Center }, |mut v| {
+                    v.on_click(.ToggleAttestation)
+                    let box_st = v.style(ui.Style {
+                        bg: .Some(if on { p.primary } else { p.surface }),
+                        border_w: 2.0,
+                        border: .Some(if on { p.primary } else { p.border_strong }),
+                        radius: 4.0,
+                    })
+                    v.row("box", ui.Box { style: box_st, w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }, |mut v| {
+                        if on {
+                            txt(mut v, "x", "x", 12.0, ui.FACE_SEMIBOLD, p.on_primary)
+                        }
+                    })
+                    v.col("t", ui.Box { gap: 2.0 }, |mut v| {
+                        txt(mut v, "attest_lbl", "I independently reviewed this case and authorize release", 13.5, ui.FACE_SEMIBOLD, p.text)
+                        txt(mut v, "s", "The output above is decision support only. Press Space to toggle.", 12.0, ui.FACE_REGULAR, p.muted)
+                    })
+                })
+            }
         })
-        v.row("attest_row", ui.Box { style: toggle_st, align: .Center }, |mut v| {
-            v.on_click(.ToggleAttestation)
-            let mark = if s.attestation_confirmed { "[x]" } else { "[ ]" }
-            v.text("attest_lbl", "${mark} I confirm independent clinical review and authorize release [Space]", body_st)
+
+        v.col("airlock", ui.Box { style: card, w: .Fixed(340.0), gap: 10.0 }, |mut v| {
+            section_label(mut v, "k", "CLINICAL AIRLOCK", p)
+            txt(mut v, "airlock_note", "Assessments cannot reach Released without an explicit clinician signature.", 13.0, ui.FACE_REGULAR, p.text)
+            let steps: [str; 3] = ["Reviewed by clinician", "Attestation confirmed", "Signed & released"]
+            let reached: u64 = if released { 3u64 } else if s.attestation_confirmed { 2u64 } else { 1u64 }
+            for i in 0u64..3u64 {
+                let ok = i < reached
+                v.row_ix(i, ui.Box { gap: 10.0, align: .Center }, |mut v| {
+                    if ok { dot(mut v, "d", 10.0, .Some(p.primary), p.primary) } else { dot(mut v, "d", 10.0, .None, p.border_strong) }
+                    txt(mut v, "t", steps[i], 12.5, if ok { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if ok { p.text } else { p.muted })
+                })
+            }
         })
     })
-
-    v.text("status", s.status_banner, lbl_st)
 
     v.row("actions", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
         if released {
-            v.text("done_note", "Record signed & released (immutable).", lbl_st)
-            ui.kit.button(mut v, "return_queue_btn", "Return to Queue", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .BackToQueue)
+            txt(mut v, "done_note", "Record signed & released (immutable).", 12.5, ui.FACE_REGULAR, p.muted)
+            btn(mut v, "return_queue_btn", "Return to Queue", "Esc", .Primary, true, .BackToQueue, p)
         } else {
-            ui.kit.button(mut v, "back_btn", "Back to Review [Esc]", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, .Dark, .BackToReview)
-            ui.kit.button(
-                mut v,
-                "sign_release_btn",
-                "Sign & Release",
-                ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: !s.attestation_confirmed },
-                .Dark,
-                .ConfirmSignAndRelease,
-            )
+            btn(mut v, "back_btn", "Back to Review", "Esc", .Secondary, true, .BackToReview, p)
+            btn(mut v, "sign_release_btn", "Sign & Release", "Enter", .Primary, s.attestation_confirmed, .ConfirmSignAndRelease, p)
         }
     })
+    draw_footer_hints(mut v, s, p)
 }
 
 /// Shared `pkg/ui` `draw` function compiled into both native `orvexa.app` and WASM `orvexa.web`.
 /// Window-level `v.key` shortcuts are declared at `depth == 0` (`k.scope == Id.none()`) so
 /// `pkg/ui/routing/authority.blood` keeps them mounted across screen transitions (see DECISIONS.md D-008).
 pub fn draw(s: WorkstationState, mut v: ui.View<WorkstationMsg>) {
+    let locked = selected_locked(s)
     match s.screen {
         .Queue => {
             v.key(ui.KeyIn.Up, ui.Mods {}, .MoveUp)
@@ -604,33 +1269,51 @@ pub fn draw(s: WorkstationState, mut v: ui.View<WorkstationMsg>) {
         }
         .Review => {
             v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToQueue)
-            if !s.editing_note {
+            if locked {
+                // Read-only record: only navigation is bound.
+            } else if !s.editing_note {
                 v.key(ui.KeyIn.Enter, ui.Mods {}, .BeginSignOff)
                 v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .ToggleEditNote)
                 v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .RejectCase)
             } else {
                 v.key(ui.KeyIn.Enter, ui.Mods {}, .ToggleEditNote)
             }
-            v.key(ui.KeyIn.F { n: 8u8 }, ui.Mods {}, .RejectCase)
+            if !locked {
+                v.key(ui.KeyIn.F { n: 8u8 }, ui.Mods {}, .RejectCase)
+            }
         }
         .SignOff => {
-            v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToReview)
-            v.key(ui.KeyIn.Space, ui.Mods {}, .ToggleAttestation)
-            v.key(ui.KeyIn.Enter, ui.Mods {}, .ConfirmSignAndRelease)
+            if locked {
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToQueue)
+                v.key(ui.KeyIn.Enter, ui.Mods {}, .BackToQueue)
+            } else {
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToReview)
+                v.key(ui.KeyIn.Space, ui.Mods {}, .ToggleAttestation)
+                v.key(ui.KeyIn.Enter, ui.Mods {}, .ConfirmSignAndRelease)
+            }
         }
     }
-    let t = ui.Theme.dark()
+    if !s.editing_note {
+        v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .ToggleTheme)
+    }
+    let p = palette(s.light_theme)
     let root = v.style(ui.Style {
-        bg: .Some(t.bg),
-        pad: ui.Insets.all(20.0),
+        bg: .Some(p.canvas),
+        pad: ui.Insets.all(16.0),
     })
-    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }, |mut v| {
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }, |mut v| {
+        draw_app_bar(s, mut v, p)
         match s.screen {
-            .Queue => draw_queue_screen(s, mut v, t),
-            .Review => draw_review_screen(s, mut v, t),
-            .SignOff => draw_signoff_screen(s, mut v, t),
+            .Queue => draw_queue_screen(s, mut v, p),
+            .Review => draw_review_screen(s, mut v, p),
+            .SignOff => draw_signoff_screen(s, mut v, p),
         }
     })
+}
+
+/// Stable widget path of the amendment field; tests and focus commands share it.
+pub fn amend_field_id() -> ui.Id {
+    ui.key("root").child("panes").child("left").child("amend_box").child("amend_field")
 }
 
 priv fn build_amended_summary(orig: orvexa.domain.PhiText, note: str) -> orvexa.domain.PhiText {
@@ -753,6 +1436,9 @@ priv fn reject_selected_case(mut s: WorkstationState) {
 /// Applies one `WorkstationMsg` to `s` (shared pure state transition core).
 pub fn apply_msg(mut s: WorkstationState, move msg: WorkstationMsg) {
     match move msg {
+        .ToggleTheme => {
+            s.light_theme = !s.light_theme
+        }
         .SelectIdx { idx } => {
             if idx < s.cases.len() {
                 s.selected_idx = idx
@@ -788,7 +1474,10 @@ pub fn apply_msg(mut s: WorkstationState, move msg: WorkstationMsg) {
             s.attestation_confirmed = false
         }
         .ToggleEditNote => {
-            s.editing_note = !s.editing_note
+            // A signed/released record is immutable: never open the amendment editor on it.
+            if !selected_locked(s) || s.editing_note {
+                s.editing_note = !s.editing_note
+            }
         }
         .SetAmendNote { text } => {
             s.amend_note = move text
@@ -804,7 +1493,9 @@ pub fn apply_msg(mut s: WorkstationState, move msg: WorkstationMsg) {
         }
         .RejectCase => reject_selected_case(mut s),
         .ToggleAttestation => {
-            s.attestation_confirmed = !s.attestation_confirmed
+            if !selected_locked(s) {
+                s.attestation_confirmed = !s.attestation_confirmed
+            }
         }
         .ConfirmSignAndRelease => sign_and_release_case(mut s),
     }
@@ -815,7 +1506,7 @@ pub fn on(mut s: WorkstationState, move msg: WorkstationMsg, move cmds: ui.Cmds<
     let was_editing = s.editing_note
     apply_msg(mut s, move msg)
     if !was_editing && s.editing_note {
-        cmds.focus(ui.key("root").child("amend_box").child("amend_field"))
+        cmds.focus(amend_field_id())
     }
     move cmds
 }
@@ -825,6 +1516,6 @@ pub fn on_runner(mut s: WorkstationState, move msg: WorkstationMsg, mut cmds: ui
     let was_editing = s.editing_note
     apply_msg(mut s, move msg)
     if !was_editing && s.editing_note {
-        cmds.focus(ui.key("root").child("amend_box").child("amend_field"))
+        cmds.focus(amend_field_id())
     }
 }
