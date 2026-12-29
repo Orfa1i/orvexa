@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="428" viewBox="0 0 960 428" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="960" height="428" rx="12" fill="#0b1a22"/>
+<text x="28" y="40" font-size="22" font-weight="600" fill="#eaf6fb">Orvexa hot paths: latency per operation</text>
+<text x="28" y="66" font-size="13.5" fill="#9fbccb">blood 0.0.26 · blood bench -O3 · Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz · 2026-12-29</text>
+<line x1="230.0" y1="110" x2="230.0" y2="364" stroke="#21414f"/>
+<text x="230.0" y="382" font-size="12" fill="#9fbccb" text-anchor="middle">1.0 ns</text>
+<line x1="382.5" y1="110" x2="382.5" y2="364" stroke="#21414f"/>
+<text x="382.5" y="382" font-size="12" fill="#9fbccb" text-anchor="middle">10.0 ns</text>
+<line x1="535.0" y1="110" x2="535.0" y2="364" stroke="#21414f"/>
+<text x="535.0" y="382" font-size="12" fill="#9fbccb" text-anchor="middle">100 ns</text>
+<line x1="687.5" y1="110" x2="687.5" y2="364" stroke="#21414f"/>
+<text x="687.5" y="382" font-size="12" fill="#9fbccb" text-anchor="middle">1,000 ns</text>
+<line x1="840.0" y1="110" x2="840.0" y2="364" stroke="#21414f"/>
+<text x="840.0" y="382" font-size="12" fill="#9fbccb" text-anchor="middle">10,000 ns</text>
+<text x="535.0" y="408" font-size="12" fill="#9fbccb" text-anchor="middle">nanoseconds per iteration, log scale</text>
+<text x="216" y="143" font-size="14" fill="#eaf6fb" text-anchor="end">bench_case_intake</text>
+<rect x="230" y="124" width="153.4" height="17" rx="3" fill="#3fc7f0"/>
+<text x="389.4" y="137" font-size="12" fill="#eaf6fb">10.1 ns</text>
+<rect x="230" y="145" width="160.8" height="17" rx="3" fill="#f2a33a"/>
+<text x="396.8" y="158" font-size="12" fill="#eaf6fb">11.3 ns</text>
+<text x="216" y="201" font-size="14" fill="#eaf6fb" text-anchor="end">bench_state_transitions</text>
+<rect x="230" y="182" width="374.9" height="17" rx="3" fill="#3fc7f0"/>
+<text x="610.9" y="195" font-size="12" fill="#eaf6fb">287 ns</text>
+<rect x="230" y="203" width="383.6" height="17" rx="3" fill="#f2a33a"/>
+<text x="619.6" y="216" font-size="12" fill="#eaf6fb">328 ns</text>
+<text x="216" y="259" font-size="14" fill="#eaf6fb" text-anchor="end">bench_retrieval_fanout</text>
+<rect x="230" y="240" width="477.7" height="17" rx="3" fill="#3fc7f0"/>
+<text x="713.7" y="253" font-size="12" fill="#eaf6fb">1,357 ns</text>
+<rect x="230" y="261" width="486.9" height="17" rx="3" fill="#f2a33a"/>
+<text x="722.9" y="274" font-size="12" fill="#eaf6fb">1,559 ns</text>
+<text x="216" y="317" font-size="14" fill="#eaf6fb" text-anchor="end">bench_json_roundtrip</text>
+<rect x="230" y="298" width="509.0" height="17" rx="3" fill="#3fc7f0"/>
+<text x="745.0" y="311" font-size="12" fill="#eaf6fb">2,177 ns</text>
+<rect x="230" y="319" width="514.5" height="17" rx="3" fill="#f2a33a"/>
+<text x="750.5" y="332" font-size="12" fill="#eaf6fb">2,365 ns</text>
+<rect x="230" y="84" width="12" height="12" rx="2" fill="#3fc7f0"/>
+<text x="248" y="94" font-size="12.5" fill="#eaf6fb">median</text>
+<rect x="340" y="84" width="12" height="12" rx="2" fill="#f2a33a"/>
+<text x="358" y="94" font-size="12.5" fill="#eaf6fb">p95</text>
+</svg>

@@ -335,7 +335,7 @@ priv fn selected_case_view(s: WorkstationState) -> Option<view WorkstationCase> 
 
 // ---------------------------------------------------------------------------
 // Visual system: "glass teal" workstation look (user reference mock, 2026-12-29), layered on
-// DESIGN_BLUEPRINT.md §C semantics. State is never colour-only: every state carries a glyph
+// docs/DESIGN_BLUEPRINT.md §C semantics. State is never colour-only: every state carries a glyph
 // and a label. Released reads as *locked* (teal). Selection/focus is cyan, never red.
 // ---------------------------------------------------------------------------
 
@@ -1676,7 +1676,7 @@ priv fn draw_signoff_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>,
 
 /// Shared `pkg/ui` `draw` function compiled into both native `orvexa.app` and WASM `orvexa.web`.
 /// Window-level `v.key` shortcuts are declared at `depth == 0` (`k.scope == Id.none()`) so
-/// `pkg/ui/routing/authority.blood` keeps them mounted across screen transitions (see DECISIONS.md D-008).
+/// `pkg/ui/routing/authority.blood` keeps them mounted across screen transitions (see docs/DECISIONS.md D-008).
 pub fn draw(s: WorkstationState, mut v: ui.View<WorkstationMsg>) {
     let locked = selected_locked(s)
     if s.menu_open > 0u64 {

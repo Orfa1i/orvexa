@@ -10,3 +10,11 @@
 *.obj
 dist/
 /orvexa
+# generated background texels (python app/assets/make_rgba.py)
+*.rgba
+# tooling caches / local env
+__pycache__/
+node_modules/
+target/
+.env
+.env.*

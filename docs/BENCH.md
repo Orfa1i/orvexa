@@ -1,5 +1,32 @@
 # Orvexa Benchmarks & Artifact Sizes
 
+## Current results (2026-12-29, reproducible)
+
+Reproduce with `python scripts/bench.py`. It runs `blood bench obs --format=json`, measures release artifact sizes (raw and gzip -9), and rewrites [`assets/benchmarks/results.json`](assets/benchmarks/results.json), [`hot-paths.svg`](assets/benchmarks/hot-paths.svg) and [`artifact-sizes.svg`](assets/benchmarks/artifact-sizes.svg).
+
+Environment: `blood 0.0.26 (#2be6ca2d, store vintage #33f2e756)`, LLVM 23.1.7, Windows 11 Pro build 10.0.26300 x64, Intel Core i5-10400F @ 2.90 GHz, 16 GB RAM.
+
+| Benchmark | Median ns/iter | p95 ns/iter | Allocs/iter | MB/s |
+|---|---:|---:|---:|---:|
+| `bench_case_intake` | 10.1 | 11.3 | 0 | – |
+| `bench_state_transitions` | 287.2 | 327.8 | 2 | – |
+| `bench_retrieval_fanout` | 1,356.8 | 1,558.7 | 5 | – |
+| `bench_json_roundtrip` | 2,177.1 | 2,364.5 | 3 | 308.7 |
+
+| Artifact | Raw bytes | gzip -9 bytes |
+|---|---:|---:|
+| `dist/orvexa-app.exe` | 1,590,272 | 765,142 |
+| `dist/orvexa-api.exe` | 2,442,240 | 1,211,514 |
+| `dist/orvexa-tui.exe` | 960,000 | 456,663 |
+| `web/dist/orvexa_web.wasm` | 712,351 | 277,460 |
+| `web/dist/orvexa_wasi.wasm` | 30,152 | 13,582 |
+
+The desktop app grew from 1.44 MiB to 1.52 MiB, and the web wasm from 624 KiB to 696 KiB, since Phase 10. Both changes come from the workstation UI redesign (glass primitives, menu bar, image layer). Hot-path medians are within ±5% of the Phase 10 run.
+
+---
+
+## History (Phase 9 & 10 snapshot)
+
 > Phase 9 records WASM bundle sizes and surface build metrics. Phase 10 adds `blood bench` hot-path latency and throughput measurements plus release native binary sizes.
 
 ## 1. Environment

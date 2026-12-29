@@ -1,12 +1,12 @@
 namespace orvexa.api
 
-/// Default loopback host for the Orvexa HTTP API (matches `PROXY.md`).
+/// Default loopback host for the Orvexa HTTP API (matches `docs/PROXY.md`).
 pub const DEFAULT_API_HOST: str = "127.0.0.1"
 
-/// Default loopback port for the Orvexa HTTP API (matches `PROXY.md`).
+/// Default loopback port for the Orvexa HTTP API (matches `docs/PROXY.md`).
 pub const DEFAULT_API_PORT: u16 = 8080u16
 
-/// Default maximum HTTP request body size (1 MiB, matching `PROXY.md`).
+/// Default maximum HTTP request body size (1 MiB, matching `docs/PROXY.md`).
 pub const API_MAX_BODY_BYTES: u64 = 1_048_576u64
 
 /// Refined pagination page size enforced by `GET /v1/cases` (`1..=100`).

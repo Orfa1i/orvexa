@@ -1,0 +1,208 @@
+{
+  "date": "2026-12-29",
+  "environment": {
+    "blood": "blood 0.0.26 (#2be6ca2d, store vintage #33f2e756)",
+    "os": "Windows 11 (build 10.0.26300) AMD64",
+    "cpu": "Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz",
+    "python": "3.11.9"
+  },
+  "bench": [
+    {
+      "name": "orvexa.obs.bench_case_intake",
+      "stats": {
+        "samples": 15,
+        "iters_per_sample": 524288,
+        "total_iters": 7864320,
+        "total_ns": 81057900,
+        "min_ns_per_iter": 10.068321228027344,
+        "median_ns_per_iter": 10.13946533203125,
+        "mean_ns_per_iter": 10.307044982910156,
+        "p95_ns_per_iter": 11.334228515625,
+        "max_ns_per_iter": 11.334228515625,
+        "allocs_per_iter": 0.0,
+        "heap_bytes_per_iter": 0.0,
+        "buffer_copies_per_iter": 0.0
+      },
+      "bytes_per_iter": null,
+      "mb_per_sec": null,
+      "hw": null,
+      "rss_bytes": 3964928,
+      "peak_rss_bytes": 3964928,
+      "checksum": 4926,
+      "batch_ns": [
+        5341600,
+        5278700,
+        5306100,
+        5594200,
+        5367700,
+        5464300,
+        5626600,
+        5297300,
+        5289800,
+        5942400,
+        5316000,
+        5309100,
+        5334000,
+        5304500,
+        5285600
+      ]
+    },
+    {
+      "name": "orvexa.obs.bench_json_roundtrip",
+      "stats": {
+        "samples": 15,
+        "iters_per_sample": 4096,
+        "total_iters": 61440,
+        "total_ns": 135543900,
+        "min_ns_per_iter": 2143.896484375,
+        "median_ns_per_iter": 2177.0751953125,
+        "mean_ns_per_iter": 2206.1181640625,
+        "p95_ns_per_iter": 2364.5263671875,
+        "max_ns_per_iter": 2364.5263671875,
+        "allocs_per_iter": 3.0,
+        "heap_bytes_per_iter": 1208.0,
+        "buffer_copies_per_iter": 0.0
+      },
+      "bytes_per_iter": 672,
+      "mb_per_sec": 308.67101028338175,
+      "hw": null,
+      "rss_bytes": 4079616,
+      "peak_rss_bytes": 4079616,
+      "checksum": 2025,
+      "batch_ns": [
+        9308900,
+        8871200,
+        9685100,
+        8917300,
+        8781400,
+        8994000,
+        8922400,
+        8857500,
+        8868200,
+        9612700,
+        8976800,
+        8809100,
+        8892700,
+        8829200,
+        9217400
+      ]
+    },
+    {
+      "name": "orvexa.obs.bench_retrieval_fanout",
+      "stats": {
+        "samples": 15,
+        "iters_per_sample": 4096,
+        "total_iters": 61440,
+        "total_ns": 85050900,
+        "min_ns_per_iter": 1325.341796875,
+        "median_ns_per_iter": 1356.8359375,
+        "mean_ns_per_iter": 1384.2919921875,
+        "p95_ns_per_iter": 1558.69140625,
+        "max_ns_per_iter": 1558.69140625,
+        "allocs_per_iter": 5.0,
+        "heap_bytes_per_iter": 1504.0,
+        "buffer_copies_per_iter": 0.0
+      },
+      "bytes_per_iter": null,
+      "mb_per_sec": null,
+      "hw": null,
+      "rss_bytes": 4005888,
+      "peak_rss_bytes": 4005888,
+      "checksum": 18,
+      "batch_ns": [
+        5557600,
+        5552800,
+        6384400,
+        5574900,
+        5695600,
+        5531900,
+        5555300,
+        5863400,
+        5928200,
+        5968100,
+        5481300,
+        5433400,
+        5428600,
+        5443400,
+        5652000
+      ]
+    },
+    {
+      "name": "orvexa.obs.bench_state_transitions",
+      "stats": {
+        "samples": 15,
+        "iters_per_sample": 32768,
+        "total_iters": 491520,
+        "total_ns": 142973100,
+        "min_ns_per_iter": 258.2794189453125,
+        "median_ns_per_iter": 287.2406005859375,
+        "mean_ns_per_iter": 290.8795166015625,
+        "p95_ns_per_iter": 327.8228759765625,
+        "max_ns_per_iter": 327.8228759765625,
+        "allocs_per_iter": 2.0,
+        "heap_bytes_per_iter": 368.0,
+        "buffer_copies_per_iter": 1.0
+      },
+      "bytes_per_iter": null,
+      "mb_per_sec": null,
+      "hw": null,
+      "rss_bytes": 4001792,
+      "peak_rss_bytes": 4001792,
+      "checksum": 3,
+      "batch_ns": [
+        9009300,
+        9565400,
+        8586300,
+        9778800,
+        8463300,
+        8965000,
+        8809000,
+        10742100,
+        10275200,
+        10362700,
+        9944500,
+        10630800,
+        9320200,
+        9412300,
+        9108200
+      ]
+    }
+  ],
+  "artifacts": [
+    {
+      "name": "orvexa-app.exe",
+      "path": "dist/orvexa-app.exe",
+      "role": "Native desktop workstation",
+      "raw_bytes": 1590272,
+      "gzip9_bytes": 765142
+    },
+    {
+      "name": "orvexa-api.exe",
+      "path": "dist/orvexa-api.exe",
+      "role": "Loopback HTTP JSON API",
+      "raw_bytes": 2442240,
+      "gzip9_bytes": 1211514
+    },
+    {
+      "name": "orvexa-tui.exe",
+      "path": "dist/orvexa-tui.exe",
+      "role": "Admin operator TUI",
+      "raw_bytes": 960000,
+      "gzip9_bytes": 456663
+    },
+    {
+      "name": "orvexa_web.wasm",
+      "path": "web/dist/orvexa_web.wasm",
+      "role": "Browser canvas client",
+      "raw_bytes": 712351,
+      "gzip9_bytes": 277460
+    },
+    {
+      "name": "orvexa_wasi.wasm",
+      "path": "web/dist/orvexa_wasi.wasm",
+      "role": "WASI airlock check",
+      "raw_bytes": 30152,
+      "gzip9_bytes": 13582
+    }
+  ]
+}

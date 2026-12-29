@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="486" viewBox="0 0 960 486" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+<rect width="960" height="486" rx="12" fill="#0b1a22"/>
+<text x="28" y="40" font-size="22" font-weight="600" fill="#eaf6fb">Release artifact sizes</text>
+<text x="28" y="66" font-size="13.5" fill="#9fbccb">blood 0.0.26 · release / --opt z builds · 2026-12-29</text>
+<line x1="230.0" y1="110" x2="230.0" y2="422" stroke="#21414f"/>
+<text x="230.0" y="440" font-size="12" fill="#9fbccb" text-anchor="middle">0</text>
+<line x1="352.0" y1="110" x2="352.0" y2="422" stroke="#21414f"/>
+<text x="352.0" y="440" font-size="12" fill="#9fbccb" text-anchor="middle">512 KiB</text>
+<line x1="474.0" y1="110" x2="474.0" y2="422" stroke="#21414f"/>
+<text x="474.0" y="440" font-size="12" fill="#9fbccb" text-anchor="middle">1.00 MiB</text>
+<line x1="596.0" y1="110" x2="596.0" y2="422" stroke="#21414f"/>
+<text x="596.0" y="440" font-size="12" fill="#9fbccb" text-anchor="middle">1.50 MiB</text>
+<line x1="718.0" y1="110" x2="718.0" y2="422" stroke="#21414f"/>
+<text x="718.0" y="440" font-size="12" fill="#9fbccb" text-anchor="middle">2.00 MiB</text>
+<line x1="840.0" y1="110" x2="840.0" y2="422" stroke="#21414f"/>
+<text x="840.0" y="440" font-size="12" fill="#9fbccb" text-anchor="middle">2.50 MiB</text>
+<text x="535.0" y="466" font-size="12" fill="#9fbccb" text-anchor="middle">file size</text>
+<text x="216" y="143" font-size="14" fill="#eaf6fb" text-anchor="end">orvexa-app.exe</text>
+<rect x="230" y="124" width="370.1" height="17" rx="3" fill="#3fc7f0"/>
+<text x="606.1" y="137" font-size="12" fill="#eaf6fb">1.52 MiB</text>
+<rect x="230" y="145" width="178.0" height="17" rx="3" fill="#f2a33a"/>
+<text x="414.0" y="158" font-size="12" fill="#eaf6fb">747 KiB</text>
+<text x="216" y="201" font-size="14" fill="#eaf6fb" text-anchor="end">orvexa-api.exe</text>
+<rect x="230" y="182" width="568.3" height="17" rx="3" fill="#3fc7f0"/>
+<text x="804.3" y="195" font-size="12" fill="#eaf6fb">2.33 MiB</text>
+<rect x="230" y="203" width="281.9" height="17" rx="3" fill="#f2a33a"/>
+<text x="517.9" y="216" font-size="12" fill="#eaf6fb">1.16 MiB</text>
+<text x="216" y="259" font-size="14" fill="#eaf6fb" text-anchor="end">orvexa-tui.exe</text>
+<rect x="230" y="240" width="223.4" height="17" rx="3" fill="#3fc7f0"/>
+<text x="459.4" y="253" font-size="12" fill="#eaf6fb">938 KiB</text>
+<rect x="230" y="261" width="106.3" height="17" rx="3" fill="#f2a33a"/>
+<text x="342.3" y="274" font-size="12" fill="#eaf6fb">446 KiB</text>
+<text x="216" y="317" font-size="14" fill="#eaf6fb" text-anchor="end">orvexa_web.wasm</text>
+<rect x="230" y="298" width="165.8" height="17" rx="3" fill="#3fc7f0"/>
+<text x="401.8" y="311" font-size="12" fill="#eaf6fb">696 KiB</text>
+<rect x="230" y="319" width="64.6" height="17" rx="3" fill="#f2a33a"/>
+<text x="300.6" y="332" font-size="12" fill="#eaf6fb">271 KiB</text>
+<text x="216" y="375" font-size="14" fill="#eaf6fb" text-anchor="end">orvexa_wasi.wasm</text>
+<rect x="230" y="356" width="7.0" height="17" rx="3" fill="#3fc7f0"/>
+<text x="243.0" y="369" font-size="12" fill="#eaf6fb">29 KiB</text>
+<rect x="230" y="377" width="3.2" height="17" rx="3" fill="#f2a33a"/>
+<text x="239.2" y="390" font-size="12" fill="#eaf6fb">13 KiB</text>
+<rect x="230" y="84" width="12" height="12" rx="2" fill="#3fc7f0"/>
+<text x="248" y="94" font-size="12.5" fill="#eaf6fb">raw</text>
+<rect x="340" y="84" width="12" height="12" rx="2" fill="#f2a33a"/>
+<text x="358" y="94" font-size="12.5" fill="#eaf6fb">gzip -9</text>
+</svg>
