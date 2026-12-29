@@ -218,7 +218,7 @@ test "AssessmentState airlock forbids Released without clinician signature and p
         false
     } catch {
         DomainError.IllegalTransition { .. } => true,
-        _ => false,
+        other => fail other,
     }
     assert bad_release
 
@@ -228,9 +228,35 @@ test "AssessmentState airlock forbids Released without clinician signature and p
         false
     } catch {
         DomainError.MissingSignature => true,
-        _ => false,
+        other => fail other,
     }
     assert bad_sign
+
+    // Rejecting from InReview leaves lc.signature as None so retry -> Signed succeeds
+    let reject_sig = SignatureRecord {
+        signature_id: SignatureId.new(NonZeroId(100)),
+        clinician_id: ClinicianId.new(NonZeroId(7)),
+        signed_at_ns: EpochNs(1_700_000_000_000_000_100),
+        decision: .Rejected,
+    }
+    let bad_reject_accept = try {
+        let _ = lc5.clone().transition(.Rejected, signature: .Some(sig))?
+        false
+    } catch {
+        DomainError.IllegalTransition { .. } => true,
+        other => fail other,
+    }
+    assert bad_reject_accept
+
+    let lc_rej = lc5.clone().transition(.Rejected, signature: .Some(reject_sig))?
+    assert lc_rej.signature.is_none()
+    let lc_retried = lc_rej.transition(.Routed)?
+        .transition(.Assigned, agent: .Some(.CardiologyAgent))?
+        .transition(.Retrieving)?
+        .transition(.Synthesized)?
+        .transition(.InReview)?
+        .transition(.Signed, signature: .Some(sig))?
+    assert lc_retried.state == .Signed
 
     // Sign and release cleanly
     let lc6 = lc5.transition(.Signed, signature: .Some(sig))?
@@ -243,7 +269,7 @@ test "AssessmentState airlock forbids Released without clinician signature and p
         false
     } catch {
         DomainError.ImmutableAfterSign => true,
-        _ => false,
+        other => fail other,
     }
     assert bad_post_release
 }
@@ -259,7 +285,7 @@ test "single-agent assignment and retry budget invariants" {
         false
     } catch {
         DomainError.AlreadyAssigned => true,
-        _ => false,
+        other => fail other,
     }
     assert double_assign
 
@@ -275,7 +301,7 @@ test "single-agent assignment and retry budget invariants" {
         false
     } catch {
         DomainError.RetryBudgetExhausted => true,
-        _ => false,
+        other => fail other,
     }
     assert exhausted
 }

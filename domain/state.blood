@@ -171,20 +171,34 @@ pub fn CaseLifecycle.transition(
         }
     }
 
-    let next_sig: Option<SignatureRecord> = match (lc.signature, signature) {
-        (.Some(existing), .Some(_)) => fail .ImmutableAfterSign,
-        (.Some(existing), .None) => .Some(existing),
-        (.None, .Some(incoming)) => .Some(incoming),
-        (.None, .None) => .None,
-    }
-
-    if rule.requires_signature {
-        let .Some(sig) = next_sig else {
-            fail .MissingSignature
+    let next_sig: Option<SignatureRecord> = if next is .Signed {
+        match (lc.signature, signature) {
+            (.Some(_), .Some(_)) => fail .ImmutableAfterSign,
+            (.Some(existing), .None) => .Some(existing),
+            (.None, .Some(incoming)) => {
+                if incoming.decision is .Rejected {
+                    fail .IllegalTransition { from, to: next }
+                }
+                .Some(incoming)
+            },
+            (.None, .None) => fail .MissingSignature,
         }
-        if sig.decision is .Rejected {
+    } else if next is .Rejected {
+        if signature is .Some(sig_rec) {
+            if !(sig_rec.decision is .Rejected) {
+                fail .IllegalTransition { from, to: next }
+            }
+        }
+        .None
+    } else {
+        if signature.is_some() {
             fail .IllegalTransition { from, to: next }
         }
+        lc.signature
+    }
+
+    if rule.requires_signature && next_sig.is_none() {
+        fail .MissingSignature
     }
 
     let next_retries: RetryCount = if rule.is_retry {
