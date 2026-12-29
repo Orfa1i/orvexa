@@ -41,6 +41,9 @@ pub struct WorkstationState {
     pub status_banner: str = "Keyboard: Up/Down select case, Enter opens Case",
     /// Light theme for bright ED/ward settings; dark for reading rooms. Identical layout.
     pub light_theme: bool = false,
+    /// 0 = no menu open; 1..=5 = File, Edit, View, Tools, Help.
+    pub menu_open: u64 = 0u64,
+    pub quit_requested: bool = false,
 }
 
 /// UI messages emitted by `draw` and handled by `on` / `on_runner`.
@@ -59,6 +62,10 @@ pub enum WorkstationMsg {
     ToggleAttestation,
     ConfirmSignAndRelease,
     ToggleTheme,
+    ToggleMenu { idx: u64 },
+    CloseMenu,
+    ShowAbout,
+    Quit,
 }
 
 priv fn make_phi(raw: str) -> orvexa.domain.PhiText {
@@ -323,59 +330,124 @@ priv fn selected_case_view(s: WorkstationState) -> Option<view WorkstationCase> 
 }
 
 // ---------------------------------------------------------------------------
-// Visual system (DESIGN_BLUEPRINT.md §C.1). All state pairs measured >= 7:1 (WCAG AAA);
-// borders >= 3:1. No green anywhere: nothing AI-produced is "correct" by default, and a
-// released record reads as *locked* (teal), not *approved*.
+// Visual system: "glass teal" workstation look (user reference mock, 2026-12-29), layered on
+// DESIGN_BLUEPRINT.md §C semantics. State is never colour-only: every state carries a glyph
+// and a label. Released reads as *locked* (teal). Selection/focus is cyan, never red.
 // ---------------------------------------------------------------------------
 
 @derive(Eq)
 priv struct Pal {
-    canvas: ui.Color,
+    canvas_top: ui.Color,
+    canvas_bot: ui.Color,
     surface: ui.Color,
     raised: ui.Color,
+    raised_top: ui.Color,
+    raised_bot: ui.Color,
+    panel_top: ui.Color,
+    panel_bot: ui.Color,
+    head_top: ui.Color,
+    head_bot: ui.Color,
+    bar_top: ui.Color,
+    bar_bot: ui.Color,
+    foot_top: ui.Color,
+    foot_bot: ui.Color,
+    menu_top: ui.Color,
+    menu_bot: ui.Color,
+    menu_fg: ui.Color,
+    menu_hot: ui.Color,
+    sel_top: ui.Color,
+    sel_bot: ui.Color,
+    row_hover: ui.Color,
     border: ui.Color,
     border_strong: ui.Color,
+    divider: ui.Color,
+    glow: ui.Color,
     text: ui.Color,
     muted: ui.Color,
     primary: ui.Color,
+    primary_top: ui.Color,
+    primary_bot: ui.Color,
     on_primary: ui.Color,
     danger: ui.Color,
     review_fg: ui.Color,
     review_bg: ui.Color,
+    review_border: ui.Color,
     degraded_fg: ui.Color,
     degraded_bg: ui.Color,
+    flag_top: ui.Color,
+    flag_bot: ui.Color,
+    flag_border: ui.Color,
+    flag_fg: ui.Color,
     missing_fg: ui.Color,
     missing_bg: ui.Color,
     released_fg: ui.Color,
     released_bg: ui.Color,
+    conf_high: ui.Color,
+    info: ui.Color,
 }
 
 priv fn hex(rgb: u32) -> ui.Color {
     ui.Color.from_rgb(rgb, 1.0)
 }
 
+priv fn hexa(rgb: u32, a: f32) -> ui.Color {
+    ui.Color.from_rgb(rgb, a)
+}
+
+priv fn grad(top: ui.Color, bot: ui.Color) -> Option<ui.Gradient> {
+    .Some(ui.Gradient { from: top, to: bot, vertical: true })
+}
+
 priv fn palette(light: bool) -> Pal {
     if light {
         return Pal {
-            canvas: hex(0xF6F6F4u32), surface: hex(0xFFFFFFu32), raised: hex(0xEEF0F3u32),
-            border: hex(0xD5D8DCu32), border_strong: hex(0x7A8088u32),
-            text: hex(0x1A1C1Eu32), muted: hex(0x4A4F55u32),
-            primary: hex(0x1F4FD1u32), on_primary: hex(0xFFFFFFu32), danger: hex(0xB42318u32),
-            review_fg: hex(0x5C3A00u32), review_bg: hex(0xFFF1CCu32),
+            canvas_top: hex(0xF4F7F9u32), canvas_bot: hex(0xE3EAEEu32),
+            surface: hex(0xFFFFFFu32), raised: hex(0xEEF2F5u32),
+            raised_top: hex(0xF6F8FAu32), raised_bot: hex(0xE8EDF1u32),
+            panel_top: hex(0xFFFFFFu32), panel_bot: hex(0xF6F9FBu32),
+            head_top: hex(0xF1F5F8u32), head_bot: hex(0xE1E8EDu32),
+            bar_top: hex(0xFFFFFFu32), bar_bot: hex(0xEDF2F5u32),
+            foot_top: hex(0xEDF2F5u32), foot_bot: hex(0xE1E8EDu32),
+            menu_top: hex(0xFAFBFCu32), menu_bot: hex(0xE6ECF0u32),
+            menu_fg: hex(0x1A1C1Eu32), menu_hot: hex(0xCFE3F1u32),
+            sel_top: hex(0xE6F1FBu32), sel_bot: hex(0xD5E7F7u32), row_hover: hex(0xEEF4F8u32),
+            border: hex(0xCBD3D9u32), border_strong: hex(0x7A8088u32),
+            divider: hex(0xE0E5E9u32), glow: hex(0x1F6FD1u32),
+            text: hex(0x1A1C1Eu32), muted: hex(0x4A5560u32),
+            primary: hex(0x1F5FD1u32), primary_top: hex(0x2F6FE3u32), primary_bot: hex(0x1A4DB0u32),
+            on_primary: hex(0xFFFFFFu32), danger: hex(0xB42318u32),
+            review_fg: hex(0x5C3A00u32), review_bg: hex(0xFFF1CCu32), review_border: hex(0xD9A93Eu32),
             degraded_fg: hex(0x8A2C0Du32), degraded_bg: hex(0xFFE8D9u32),
+            flag_top: hex(0xFFE9DAu32), flag_bot: hex(0xFFD7BFu32), flag_border: hex(0xE39563u32),
+            flag_fg: hex(0x7A2608u32),
             missing_fg: hex(0x8F1D1Du32), missing_bg: hex(0xFDE4E4u32),
             released_fg: hex(0x0B4452u32), released_bg: hex(0xDCEFF3u32),
+            conf_high: hex(0x23803Du32), info: hex(0x1F5FD1u32),
         }
     }
     Pal {
-        canvas: hex(0x0B0D0Fu32), surface: hex(0x14171Au32), raised: hex(0x1C2025u32),
-        border: hex(0x2A2F35u32), border_strong: hex(0x6B737Cu32),
-        text: hex(0xE8EAEDu32), muted: hex(0xA6ADB5u32),
-        primary: hex(0x8FB0FFu32), on_primary: hex(0x0B0D0Fu32), danger: hex(0xFF8A8Au32),
-        review_fg: hex(0xFFD480u32), review_bg: hex(0x2A2008u32),
-        degraded_fg: hex(0xFFB98Au32), degraded_bg: hex(0x2B1407u32),
-        missing_fg: hex(0xFFA8A8u32), missing_bg: hex(0x2C0C0Cu32),
-        released_fg: hex(0x86D9E6u32), released_bg: hex(0x062228u32),
+        canvas_top: hex(0x1B5C75u32), canvas_bot: hex(0x0A1D28u32),
+        surface: hexa(0x123A4Cu32, 0.85), raised: hexa(0x1E4B5Eu32, 0.92),
+        raised_top: hexa(0x336A80u32, 0.92), raised_bot: hexa(0x1B4357u32, 0.92),
+        panel_top: hexa(0x2A6A84u32, 0.50), panel_bot: hexa(0x0D2A38u32, 0.72),
+        head_top: hex(0x336F87u32), head_bot: hex(0x1E4A5Du32),
+        bar_top: hex(0x2F7894u32), bar_bot: hex(0x154659u32),
+        foot_top: hex(0x123747u32), foot_bot: hex(0x0A2230u32),
+        menu_top: hex(0xF6F8FAu32), menu_bot: hex(0xDCE4E9u32),
+        menu_fg: hex(0x1A1C1Eu32), menu_hot: hex(0xCBE4F3u32),
+        sel_top: hex(0x2F82A9u32), sel_bot: hex(0x1A5373u32), row_hover: hex(0x1D4A5Eu32),
+        border: hexa(0x5C9FB6u32, 0.55), border_strong: hex(0x7FB6C9u32),
+        divider: hexa(0x8FC4D6u32, 0.22), glow: hex(0x6FD6FAu32),
+        text: hex(0xF2F8FAu32), muted: hex(0xA9C6D2u32),
+        primary: hex(0x3FB2DEu32), primary_top: hex(0x2E90BBu32), primary_bot: hex(0x155D80u32),
+        on_primary: hex(0xFFFFFFu32), danger: hex(0xFF9A9Au32),
+        review_fg: hex(0xFFD47Au32), review_bg: hexa(0x5A4410u32, 0.88), review_border: hex(0xD9A93Eu32),
+        degraded_fg: hex(0xFFC79Au32), degraded_bg: hex(0x3A1F0Cu32),
+        flag_top: hex(0xC8692Au32), flag_bot: hex(0x8E4314u32), flag_border: hex(0xF5A45Au32),
+        flag_fg: hex(0xFFFFFFu32),
+        missing_fg: hex(0xFF8E8Eu32), missing_bg: hex(0x3A1414u32),
+        released_fg: hex(0x86D9E6u32), released_bg: hexa(0x0B3A45u32, 0.92),
+        conf_high: hex(0x5BCB6Eu32), info: hex(0x7FC8F0u32),
     }
 }
 
@@ -416,7 +488,7 @@ priv fn confidence_short(band: orvexa.domain.ConfidenceBand) -> str {
 
 priv fn confidence_color(band: orvexa.domain.ConfidenceBand, p: Pal) -> ui.Color {
     match band {
-        .High => p.text,
+        .High => p.conf_high,
         .Moderate => p.review_fg,
         .Low => p.degraded_fg,
         .Insufficient => p.missing_fg,
@@ -444,53 +516,79 @@ priv fn dot(mut v: ui.View<WorkstationMsg>, key: str, d: f32, fill: Option<ui.Co
     v.row(key, ui.Box { style: st, w: .Fixed(d), h: .Fixed(d) }, |mut _v| {})
 }
 
+priv fn rule(mut v: ui.View<WorkstationMsg>, key: str, c: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(c) })
+    v.row(key, ui.Box { style: st, h: .Fixed(1.0) }, |mut _v| {})
+}
+
+priv fn vrule(mut v: ui.View<WorkstationMsg>, key: str, h: f32, c: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(c) })
+    v.row(key, ui.Box { style: st, w: .Fixed(1.0), h: .Fixed(h) }, |mut _v| {})
+}
+
+/// Glossy status pill: dot + label, 1px bright rim (the "glow" in the reference look).
 priv fn pill(mut v: ui.View<WorkstationMsg>, key: str, label: str, fg: ui.Color, bg: ui.Color) {
     let st = v.style(ui.Style {
         bg: .Some(bg),
+        gradient: grad(ui.Color.mix_srgb(bg, fg, 0.16), bg),
         border_w: 1.0,
-        border: .Some(ui.Color.mix_srgb(bg, fg, 0.45)),
-        radius: 11.0,
-        pad: ui.Insets.xy(9.0, 3.0),
+        border: .Some(ui.Color.mix_srgb(bg, fg, 0.70)),
+        radius: 12.0,
+        pad: ui.Insets.xy(10.0, 3.0),
     })
     v.row(key, ui.Box { style: st, w: .Hug, gap: 6.0, align: .Center }, |mut v| {
-        dot(mut v, "d", 6.0, .Some(fg), fg)
-        txt(mut v, "l", label, 11.5, ui.FACE_SEMIBOLD, fg)
+        dot(mut v, "d", 7.0, .Some(fg), fg)
+        txt(mut v, "l", label, 12.0, ui.FACE_SEMIBOLD, fg)
     })
 }
 
 /// Agent identity is a rectangular label chip: never an avatar, never first person.
 priv fn agent_chip(mut v: ui.View<WorkstationMsg>, key: str, label: str, p: Pal) {
     let st = v.style(ui.Style {
-        bg: .Some(p.raised),
+        gradient: grad(p.raised_top, p.raised_bot),
         border_w: 1.0,
         border: .Some(p.border_strong),
         radius: 3.0,
         pad: ui.Insets.xy(8.0, 3.0),
     })
-    v.row(key, ui.Box { style: st, w: .Hug, gap: 6.0, align: .Center }, |mut v| {
+    v.row(key, ui.Box { style: st, w: .Hug, gap: 7.0, align: .Center }, |mut v| {
         let sq = v.style(ui.Style { bg: .Some(p.muted), radius: 1.0 })
-        v.row("sq", ui.Box { style: sq, w: .Fixed(7.0), h: .Fixed(7.0) }, |mut _v| {})
-        txt(mut v, "l", label, 12.0, ui.FACE_MEDIUM, p.text)
+        v.row("sq", ui.Box { style: sq, w: .Fixed(8.0), h: .Fixed(8.0) }, |mut _v| {})
+        txt(mut v, "l", label, 12.5, ui.FACE_MEDIUM, p.text)
+    })
+}
+
+/// Header chip (tenant, clinician): glass rectangle.
+priv fn glass_chip(mut v: ui.View<WorkstationMsg>, key: str, label: str, p: Pal) {
+    let st = v.style(ui.Style {
+        gradient: grad(p.raised_top, p.raised_bot),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 4.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, align: .Center }, |mut v| {
+        txt(mut v, "l", label, 13.0, ui.FACE_SEMIBOLD, p.text)
     })
 }
 
 priv fn kbd(mut v: ui.View<WorkstationMsg>, key: str, label: str, p: Pal) {
     let st = v.style(ui.Style {
-        bg: .Some(p.raised),
+        gradient: grad(p.raised_top, p.raised_bot),
         border_w: 1.0,
         border: .Some(p.border),
-        radius: 4.0,
-        pad: ui.Insets.xy(6.0, 1.0),
+        radius: 3.0,
+        pad: ui.Insets.xy(7.0, 2.0),
     })
     v.row(key, ui.Box { style: st, w: .Hug, align: .Center }, |mut v| {
-        txt(mut v, "k", label, 11.0, ui.FACE_SEMIBOLD, p.muted)
+        txt(mut v, "k", label, 11.5, ui.FACE_MEDIUM, p.text)
     })
 }
 
 priv fn hint(mut v: ui.View<WorkstationMsg>, key: str, keys: str, what: str, p: Pal) {
-    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }, |mut v| {
+    v.row(key, ui.Box { w: .Hug, gap: 7.0, align: .Center }, |mut v| {
         kbd(mut v, "kbd", keys, p)
-        txt(mut v, "what", what, 12.0, ui.FACE_REGULAR, p.muted)
+        txt(mut v, "what", what, 12.5, ui.FACE_REGULAR, p.text)
     })
 }
 
@@ -505,73 +603,76 @@ priv fn btn(
     move msg: WorkstationMsg,
     p: Pal,
 ) {
-    let (bg, fg, border) = match kind {
-        .Primary => (p.primary, p.on_primary, p.primary),
-        .Secondary => (p.surface, p.text, p.border_strong),
-        .Danger => (p.surface, p.danger, p.danger),
+    let (top, bot, fg, border) = match kind {
+        .Primary => (p.primary_top, p.primary_bot, p.on_primary, p.glow),
+        .Secondary => (p.raised_top, p.raised_bot, p.text, p.border_strong),
+        .Danger => (p.raised_top, p.raised_bot, p.danger, p.danger),
     }
     let st = v.style(ui.Style {
-        bg: .Some(bg),
-        hover_bg: .Some(ui.Color.mix_srgb(bg, fg, 0.10)),
-        pressed_bg: .Some(ui.Color.mix_srgb(bg, fg, 0.20)),
-        border_w: if kind is .Primary { 0.0 } else { 1.0 },
+        bg: .Some(bot),
+        gradient: grad(top, bot),
+        hover_bg: .Some(ui.Color.mix_srgb(bot, fg, 0.12)),
+        pressed_bg: .Some(ui.Color.mix_srgb(bot, fg, 0.22)),
+        border_w: if kind is .Primary { 1.5 } else { 1.0 },
         border: .Some(border),
-        radius: 6.0,
-        pad: ui.Insets.xy(14.0, 8.0),
-        opacity: if enabled { 1.0 } else { 0.38 },
+        radius: 5.0,
+        pad: ui.Insets.xy(16.0, 8.0),
+        opacity: if enabled { 1.0 } else { 0.40 },
     })
-    v.row(key, ui.Box { style: st, w: .Hug, gap: 8.0, align: .Center }, |mut v| {
+    v.row(key, ui.Box { style: st, w: .Hug, gap: 10.0, align: .Center }, |mut v| {
         if enabled {
             v.on_click(move msg)
         }
-        txt(mut v, "label", label, 13.0, ui.FACE_SEMIBOLD, fg)
+        txt(mut v, "label", label, 14.0, ui.FACE_SEMIBOLD, fg)
         if !shortcut.is_empty() {
             let kst = v.style(ui.Style {
                 border_w: 1.0,
-                border: .Some(ui.Color.mix_srgb(bg, fg, 0.45)),
+                border: .Some(ui.Color.mix_srgb(bot, fg, 0.50)),
                 radius: 3.0,
                 pad: ui.Insets.xy(5.0, 0.0),
             })
             v.row("sc", ui.Box { style: kst, w: .Hug, align: .Center }, |mut v| {
-                txt(mut v, "k", shortcut, 10.5, ui.FACE_MEDIUM, fg)
+                txt(mut v, "k", shortcut, 11.0, ui.FACE_MEDIUM, fg)
             })
         }
     })
 }
 
+/// Glass panel: translucent vertical gradient over the canvas, cool rim.
 priv fn card_style(mut v: ui.View<WorkstationMsg>, p: Pal) -> ui.StyleId {
     v.style(ui.Style {
-        bg: .Some(p.surface),
+        gradient: grad(p.panel_top, p.panel_bot),
         border_w: 1.0,
         border: .Some(p.border),
-        radius: 8.0,
+        radius: 6.0,
         pad: ui.Insets.all(16.0),
     })
 }
 
 priv fn section_label(mut v: ui.View<WorkstationMsg>, key: str, s: str, p: Pal) {
-    txt(mut v, key, s, 11.0, ui.FACE_SEMIBOLD, p.muted)
+    txt(mut v, key, s, 12.0, ui.FACE_MEDIUM, p.muted)
 }
 
 /// Four-rung confidence ladder; the filled rung count and the label both carry the value.
 priv fn confidence_ladder(mut v: ui.View<WorkstationMsg>, key: str, band: orvexa.domain.ConfidenceBand, show_label: bool, short: bool, p: Pal) {
     let n = confidence_rungs(band)
     let col = confidence_color(band, p)
-    v.row(key, ui.Box { w: .Hug, gap: 8.0, align: .Center }, |mut v| {
+    v.row(key, ui.Box { w: .Hug, gap: 9.0, align: .Center }, |mut v| {
         v.row("bars", ui.Box { w: .Hug, gap: 3.0, align: .Center }, |mut v| {
             for i in 0u64..4u64 {
                 let on = i < n
                 let st = v.style(ui.Style {
-                    bg: .Some(if on { col } else { p.raised }),
-                    border_w: if on { 0.0 } else { 1.0 },
-                    border: .Some(p.border),
+                    bg: .Some(if on { col } else { p.surface }),
+                    gradient: if on { grad(ui.Color.mix_srgb(col, hex(0xFFFFFFu32), 0.25), col) } else { .None },
+                    border_w: 1.0,
+                    border: .Some(if on { ui.Color.mix_srgb(col, hex(0x000000u32), 0.25) } else { p.border_strong }),
                     radius: 1.5,
                 })
-                v.row_ix(i, ui.Box { style: st, w: .Fixed(7.0), h: .Fixed(12.0) }, |mut _v| {})
+                v.row_ix(i, ui.Box { style: st, w: .Fixed(9.0), h: .Fixed(15.0) }, |mut _v| {})
             }
         })
         if show_label {
-            txt(mut v, "lbl", if short { confidence_short(band) } else { confidence_label(band).to_owned() }, 12.0, ui.FACE_MEDIUM, col)
+            txt(mut v, "lbl", if short { confidence_short(band) } else { confidence_label(band).to_owned() }, 14.0, ui.FACE_MEDIUM, if band is .High { p.text } else { col })
         }
     })
 }
@@ -599,17 +700,17 @@ priv fn source_letter(src: orvexa.domain.KnowledgeSource) -> str {
 
 /// P / F / R / M strip: all four letters always render, so a failure can never hide by omission.
 priv fn source_strip(mut v: ui.View<WorkstationMsg>, key: str, mask: orvexa.domain.SourceMask, p: Pal) {
-    v.row(key, ui.Box { w: .Hug, gap: 7.0, align: .Center }, |mut v| {
+    v.row(key, ui.Box { w: .Hug, gap: 9.0, align: .Center }, |mut v| {
         for i in 0u64..4u64 {
             let src = ALL_SOURCES[i]
             let ok = source_ok(mask, src)
-            v.row_ix(i, ui.Box { w: .Hug, gap: 3.0, align: .Center }, |mut v| {
+            v.row_ix(i, ui.Box { w: .Hug, gap: 4.0, align: .Center }, |mut v| {
                 if ok {
-                    dot(mut v, "d", 8.0, .Some(p.released_fg), p.released_fg)
+                    dot(mut v, "d", 10.0, .Some(p.info), p.info)
                 } else {
-                    dot(mut v, "d", 8.0, .None, p.missing_fg)
+                    dot(mut v, "d", 10.0, .None, p.missing_fg)
                 }
-                txt(mut v, "l", source_letter(src), 11.0, ui.FACE_SEMIBOLD, if ok { p.muted } else { p.missing_fg })
+                txt(mut v, "l", source_letter(src), 13.0, ui.FACE_MEDIUM, if ok { p.muted } else { p.missing_fg })
             })
         }
     })
@@ -626,9 +727,9 @@ priv fn rr_flag(rr: u64) -> bool { rr > 20u64 || rr < 10u64 }
 priv fn temp_flag(t10: u64) -> bool { t10 >= 380u64 || t10 < 355u64 }
 
 priv fn vital_inline(mut v: ui.View<WorkstationMsg>, key: str, label: str, value: str, flagged: bool, p: Pal) {
-    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }, |mut v| {
-        txt(mut v, "l", label, 11.5, ui.FACE_REGULAR, p.muted)
-        txt(mut v, "v", value, 12.5, ui.FACE_SEMIBOLD, if flagged { p.degraded_fg } else { p.text })
+    v.row(key, ui.Box { w: .Hug, gap: 5.0, align: .Center }, |mut v| {
+        txt(mut v, "l", label, 13.0, ui.FACE_REGULAR, p.muted)
+        txt(mut v, "v", value, 14.0, ui.FACE_SEMIBOLD, if flagged { p.review_fg } else { p.text })
     })
 }
 
@@ -641,29 +742,34 @@ priv struct Vital {
 }
 
 priv fn vital_tile(mut v: ui.View<WorkstationMsg>, key: str, vt: Vital, p: Pal) {
-    let label = vt.label
-    let value = vt.value
-    let unit = vt.unit
     let flagged = vt.flagged
-    let vt_high = vt.high
     let st = v.style(ui.Style {
-        bg: .Some(if flagged { p.degraded_bg } else { p.raised }),
-        border_w: 1.0,
-        border: .Some(if flagged { ui.Color.mix_srgb(p.degraded_bg, p.degraded_fg, 0.5) } else { p.border }),
-        radius: 6.0,
-        pad: ui.Insets.xy(12.0, 8.0),
+        gradient: if flagged { grad(p.flag_top, p.flag_bot) } else { grad(p.raised_top, p.raised_bot) },
+        border_w: if flagged { 1.5 } else { 1.0 },
+        border: .Some(if flagged { p.flag_border } else { p.border }),
+        radius: 5.0,
+        pad: ui.Insets.xy(14.0, 9.0),
     })
-    v.col(key, ui.Box { style: st, w: .Fill, gap: 2.0 }, |mut v| {
+    let fg = if flagged { p.flag_fg } else { p.text }
+    v.col(key, ui.Box { style: st, w: .Fill, gap: 3.0 }, |mut v| {
         v.row("top", ui.Box { gap: 6.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            v.row("lu", ui.Box { w: .Hug, gap: 4.0, align: .Center }, |mut v| {
-                txt(mut v, "l", label, 11.0, ui.FACE_SEMIBOLD, if flagged { p.degraded_fg } else { p.muted })
-                txt(mut v, "u", unit, 10.5, ui.FACE_REGULAR, p.muted)
+            v.row("lu", ui.Box { w: .Hug, gap: 5.0, align: .Center }, |mut v| {
+                txt(mut v, "l", vt.label, 12.5, ui.FACE_SEMIBOLD, fg)
+                txt(mut v, "u", vt.unit, 12.0, ui.FACE_REGULAR, if flagged { fg } else { p.muted })
             })
             if flagged {
-                txt(mut v, "f", if vt_high { "HIGH" } else { "LOW" }, 10.0, ui.FACE_SEMIBOLD, p.degraded_fg)
+                let badge = v.style(ui.Style {
+                    bg: .Some(hexa(0x000000u32, 0.22)),
+                    radius: 3.0,
+                    pad: ui.Insets.xy(6.0, 1.0),
+                })
+                v.row("f", ui.Box { style: badge, w: .Hug, gap: 4.0, align: .Center }, |mut v| {
+                    txt(mut v, "i", "!", 11.0, ui.FACE_SEMIBOLD, fg)
+                    txt(mut v, "t", if vt.high { "HIGH" } else { "LOW" }, 11.0, ui.FACE_SEMIBOLD, fg)
+                })
             }
         })
-        txt(mut v, "v", value, 20.0, ui.FACE_SEMIBOLD, if flagged { p.degraded_fg } else { p.text })
+        txt(mut v, "v", vt.value, 24.0, ui.FACE_SEMIBOLD, fg)
     })
 }
 
@@ -679,69 +785,162 @@ priv fn vitals_grid(mut v: ui.View<WorkstationMsg>, key: str, c: WorkstationCase
     let adult = is_adult(m)
     // Wide panes: 3 tiles per row; narrow preview: 2 per row so values never wrap.
     let per_row: u64 = if wide { 3u64 } else { 2u64 }
-    v.col(key, ui.Box { gap: 8.0 }, |mut v| {
+    v.col(key, ui.Box { gap: 10.0 }, |mut v| {
         for r in 0u64..(6u64 / per_row) {
-            v.row_ix(r, ui.Box { gap: 8.0 }, |mut v| {
+            v.row_ix(r, ui.Box { gap: 10.0 }, |mut v| {
                 for k in 0u64..per_row {
                     let idx = r * per_row + k
                     if idx == 0u64 {
                         vital_tile(mut v, "hr", Vital { label: "HR", value: "${hr}", unit: "bpm", flagged: adult && hr_flag(hr), high: hr > 100u64 }, p)
-                    }
-                    else if idx == 1u64 {
+                    } else if idx == 1u64 {
                         vital_tile(mut v, "bp", Vital { label: "BP", value: "${sys}/${dia}", unit: "mmHg", flagged: adult && sbp_flag(sys), high: sys >= 140u64 }, p)
-                    }
-                    else if idx == 2u64 {
+                    } else if idx == 2u64 {
                         vital_tile(mut v, "spo2", Vital { label: "SpO2", value: "${spo2}", unit: "%", flagged: spo2_flag(spo2), high: false }, p)
-                    }
-                    else if idx == 3u64 {
+                    } else if idx == 3u64 {
                         vital_tile(mut v, "rr", Vital { label: "RR", value: "${rr}", unit: "/min", flagged: adult && rr_flag(rr), high: rr > 20u64 }, p)
-                    }
-                    else if idx == 4u64 {
+                    } else if idx == 4u64 {
                         vital_tile(mut v, "temp", Vital { label: "TEMP", value: "${t10 / 10u64}.${t10 % 10u64}", unit: "°C", flagged: temp_flag(t10), high: t10 >= 380u64 }, p)
-                    }
-                    else if idx == 5u64 {
+                    } else if idx == 5u64 {
                         vital_tile(mut v, "age", Vital { label: "AGE", value: if m < 24u64 { "${m}" } else { "${m / 12u64}" }, unit: if m < 24u64 { "months" } else { "years" }, flagged: false, high: false }, p)
                     }
                 }
             })
         }
         if !adult {
-            txt(mut v, "peds", "Paediatric patient: adult HR / BP / RR ranges are not applied. Use age-specific norms.", 11.5, ui.FACE_REGULAR, p.muted)
+            txt(mut v, "peds", "Paediatric patient: adult HR / BP / RR ranges are not applied. Use age-specific norms.", 12.0, ui.FACE_REGULAR, p.muted)
         }
     })
 }
 
+priv fn info_note(mut v: ui.View<WorkstationMsg>, key: str, s: str, p: Pal) {
+    let st = v.style(ui.Style {
+        gradient: grad(p.raised_top, p.raised_bot),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 5.0,
+        pad: ui.Insets.xy(14.0, 10.0),
+    })
+    v.row(key, ui.Box { style: st, gap: 10.0, align: .Center }, |mut v| {
+        let ring = v.style(ui.Style { border_w: 1.5, border: .Some(p.info), radius: 9.0 })
+        v.row("ic", ui.Box { style: ring, w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }, |mut v| {
+            txt(mut v, "i", "i", 12.0, ui.FACE_SEMIBOLD, p.info)
+        })
+        txt(mut v, "t", s, 13.0, ui.FACE_REGULAR, p.text)
+    })
+}
+
 // ---------------------------------------------------------------------------
-// Shell
+// Shell: menu bar, app bar, stepper, banners, footer
 // ---------------------------------------------------------------------------
+
+priv const MENU_W: f32 = 58.0
+priv const MENU_NAMES: [str; 5] = ["File", "Edit", "View", "Tools", "Help"]
+
+priv fn draw_menu_bar(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p: Pal) {
+    let bar = v.style(ui.Style {
+        gradient: grad(p.menu_top, p.menu_bot),
+        pad: ui.Insets.xy(4.0, 2.0),
+    })
+    v.row("menu_bar", ui.Box { style: bar, gap: 0.0, align: .Center }, |mut v| {
+        for i in 0u64..5u64 {
+            let open = s.menu_open == i + 1u64
+            let st = v.style(ui.Style {
+                bg: if open { .Some(p.menu_hot) } else { .None },
+                hover_bg: .Some(p.menu_hot),
+                radius: 3.0,
+                pad: ui.Insets.xy(10.0, 4.0),
+            })
+            v.row_ix(i, ui.Box { style: st, w: .Fixed(MENU_W), align: .Center }, |mut v| {
+                v.on_click(.ToggleMenu { idx: i + 1u64 })
+                txt(mut v, "l", MENU_NAMES[i], 14.0, ui.FACE_REGULAR, p.menu_fg)
+            })
+        }
+    })
+}
+
+priv fn menu_item(mut v: ui.View<WorkstationMsg>, key: str, label: str, shortcut: str, enabled: bool, move msg: WorkstationMsg, p: Pal) {
+    let st = v.style(ui.Style {
+        hover_bg: .Some(p.menu_hot),
+        radius: 3.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        opacity: if enabled { 1.0 } else { 0.45 },
+    })
+    v.row(key, ui.Box { style: st, w: .Fixed(230.0), gap: 16.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        if enabled {
+            v.on_click(move msg)
+        }
+        txt(mut v, "l", label, 13.5, ui.FACE_REGULAR, p.menu_fg)
+        txt(mut v, "k", shortcut, 12.5, ui.FACE_REGULAR, hex(0x5A6168u32))
+    })
+}
+
+/// Drop-down for the open menu. Every entry maps to a real message; disabled entries say why by
+/// being dimmed, never by doing nothing silently.
+priv fn draw_menu_dropdown(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p: Pal) {
+    let idx = s.menu_open
+    let left = 4.0 + (idx - 1u64).to_f32() * MENU_W
+    let review_editable = s.screen is .Review && !selected_locked(s)
+    v.col("menu_layer", ui.Box { h: .Fill, pad: ui.Insets { top: 30.0, left: left, right: 0.0, bottom: 0.0 } }, |mut v| {
+        v.on_click(.CloseMenu)
+        let st = v.style(ui.Style {
+            gradient: grad(hex(0xFBFCFDu32), hex(0xEEF2F5u32)),
+            border_w: 1.0,
+            border: .Some(hex(0x9AA6AFu32)),
+            radius: 4.0,
+            pad: ui.Insets.all(4.0),
+        })
+        v.col("menu_dropdown", ui.Box { style: st, w: .Hug, gap: 1.0 }, |mut v| {
+            if idx == 1u64 {
+                menu_item(mut v, "m_queue", "Return to queue", "Esc", !(s.screen is .Queue), .BackToQueue, p)
+                menu_item(mut v, "m_quit", "Quit", "", true, .Quit, p)
+            } else if idx == 2u64 {
+                menu_item(mut v, "m_amend", "Amend note", "e", review_editable, .ToggleEditNote, p)
+                menu_item(mut v, "m_reject", "Reject & re-route", "r", review_editable, .RejectCase, p)
+            } else if idx == 3u64 {
+                menu_item(mut v, "m_theme", if s.light_theme { "Dark theme" } else { "Light theme" }, "t", true, .ToggleTheme, p)
+            } else if idx == 4u64 {
+                let q = s.screen is .Queue
+                menu_item(mut v, "m_next", "Next case", "j", q, .MoveDown, p)
+                menu_item(mut v, "m_prev", "Previous case", "k", q, .MoveUp, p)
+                menu_item(mut v, "m_open", "Open case", "Enter", q, .OpenSelected, p)
+            } else {
+                menu_item(mut v, "m_about", "About Orvexa", "", true, .ShowAbout, p)
+            }
+        })
+    })
+}
 
 priv fn draw_app_bar(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p: Pal) {
     let bar = v.style(ui.Style {
-        bg: .Some(p.surface),
+        gradient: grad(p.bar_top, p.bar_bot),
         border_w: 1.0,
         border: .Some(p.border),
-        radius: 8.0,
-        pad: ui.Insets.xy(16.0, 10.0),
+        pad: ui.Insets.xy(24.0, 12.0),
     })
     v.row("app_bar", ui.Box { style: bar, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-        v.row("brand", ui.Box { w: .Hug, gap: 10.0, align: .Center }, |mut v| {
-            let mark = v.style(ui.Style { bg: .Some(p.primary), radius: 6.0 })
-            v.row("mark", ui.Box { style: mark, w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center }, |mut v| {
-                txt(mut v, "o", "O", 14.0, ui.FACE_SEMIBOLD, p.on_primary)
+        v.row("brand", ui.Box { w: .Hug, gap: 12.0, align: .Center }, |mut v| {
+            let mark = v.style(ui.Style {
+                gradient: grad(hex(0x5AA2EEu32), hex(0x1C4CA6u32)),
+                border_w: 1.5,
+                border: .Some(hex(0xCFE4FFu32)),
+                radius: 8.0,
             })
-            v.col("names", ui.Box { w: .Hug, gap: 0.0 }, |mut v| {
-                txt(mut v, "n", "Orvexa", 15.0, ui.FACE_SEMIBOLD, p.text)
-                txt(mut v, "s", "Orvexa Physician Workstation · decision support", 11.0, ui.FACE_REGULAR, p.muted)
+            v.row("mark", ui.Box { style: mark, w: .Fixed(32.0), h: .Fixed(34.0), align: .Center, justify: .Center }, |mut v| {
+                txt(mut v, "o", "O", 16.0, ui.FACE_SEMIBOLD, hex(0xFFFFFFu32))
+            })
+            v.col("names", ui.Box { w: .Hug, gap: 1.0 }, |mut v| {
+                txt(mut v, "n", "Orvexa", 18.0, ui.FACE_MEDIUM, p.text)
+                txt(mut v, "s", "Orvexa Physician Workstation - decision support", 13.0, ui.FACE_REGULAR, p.muted)
             })
         })
         draw_stepper(s, mut v, p)
-        v.row("chips", ui.Box { w: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        v.row("chips", ui.Box { w: .Hug, gap: 10.0, align: .Center }, |mut v| {
             let tenant_u: u64 = match s.cases.get_view(0u64) {
                 .Some(c) => id_u64(c.patient_case.tenant_id.id()),
                 .None => 0u64,
             }
-            pill(mut v, "tenant", "Tenant ${tenant_u}", p.muted, p.raised)
-            pill(mut v, "clin", "Clinician #${id_u64(s.clinician_id.id())} · signer", p.text, p.raised)
+            glass_chip(mut v, "tenant", "Tenant ${tenant_u}", p)
+            glass_chip(mut v, "clin", "Clinician #${id_u64(s.clinician_id.id())} · signer", p)
             btn(mut v, "theme", if s.light_theme { "Dark" } else { "Light" }, "t", .Secondary, true, .ToggleTheme, p)
         })
     })
@@ -754,25 +953,28 @@ priv fn draw_stepper(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p: Pal
         .SignOff => 2u64,
     }
     let names: [str; 3] = ["Queue", "Review", "Sign-off"]
-    v.row("stepper", ui.Box { w: .Hug, gap: 6.0, align: .Center }, |mut v| {
+    let wrap = v.style(ui.Style {
+        gradient: grad(p.raised_top, p.raised_bot),
+        border_w: 1.0,
+        border: .Some(p.border),
+        radius: 5.0,
+        clip_children: true,
+    })
+    v.row("stepper", ui.Box { style: wrap, w: .Hug, gap: 0.0, align: .Center }, |mut v| {
         for i in 0u64..3u64 {
             let active = i == cur
             let done = i < cur
             let st = v.style(ui.Style {
-                bg: .Some(if active { p.primary } else { p.surface }),
-                border_w: if active { 0.0 } else { 1.0 },
-                border: .Some(if done { p.border_strong } else { p.border }),
-                radius: 12.0,
-                pad: ui.Insets.xy(10.0, 3.0),
+                gradient: if active { grad(p.primary_top, p.primary_bot) } else { .None },
+                pad: ui.Insets.xy(22.0, 7.0),
             })
-            v.row_ix(i, ui.Box { style: st, w: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            v.row_ix(i, ui.Box { style: st, w: .Hug, gap: 8.0, align: .Center }, |mut v| {
                 let fg = if active { p.on_primary } else if done { p.text } else { p.muted }
-                txt(mut v, "n", "${i + 1u64}", 11.0, ui.FACE_SEMIBOLD, fg)
-                txt(mut v, "l", names[i], 12.0, ui.FACE_MEDIUM, fg)
+                txt(mut v, "n", "${i + 1u64}", 15.0, ui.FACE_MEDIUM, fg)
+                txt(mut v, "l", names[i], 15.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, fg)
             })
             if i < 2u64 {
-                let line = v.style(ui.Style { bg: .Some(p.border) })
-                v.row("sep_${i}", ui.Box { style: line, w: .Fixed(18.0), h: .Fixed(1.0) }, |mut _v| {})
+                txt(mut v, "sep_${i}", "›", 20.0, ui.FACE_REGULAR, p.border_strong)
             }
         }
     })
@@ -781,44 +983,49 @@ priv fn draw_stepper(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p: Pal
 /// Sticky decision-support banner on every pre-signature screen (THREAT_MODEL §4.2).
 priv fn draw_safety_banner(mut v: ui.View<WorkstationMsg>, p: Pal) {
     let st = v.style(ui.Style {
-        bg: .Some(p.review_bg),
+        gradient: grad(ui.Color.mix_srgb(p.review_bg, p.review_fg, 0.12), p.review_bg),
         border_w: 1.0,
-        border: .Some(ui.Color.mix_srgb(p.review_bg, p.review_fg, 0.5)),
-        radius: 8.0,
-        pad: ui.Insets.xy(0.0, 0.0),
+        border: .Some(p.review_border),
+        radius: 6.0,
         clip_children: true,
     })
     v.row("safety_banner", ui.Box { style: st, gap: 12.0, align: .Center }, |mut v| {
         let bar = v.style(ui.Style { bg: .Some(p.review_fg) })
         v.row("bar", ui.Box { style: bar, w: .Fixed(5.0), h: .Fixed(40.0) }, |mut _v| {})
         v.row("body", ui.Box { gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            txt(mut v, "banner_text", REVIEW_BANNER_TEXT, 13.0, ui.FACE_SEMIBOLD, p.review_fg)
-            txt(mut v, "sub", "Not a diagnosis · the clinical decision is yours   ", 12.0, ui.FACE_REGULAR, p.review_fg)
+            txt(mut v, "banner_text", REVIEW_BANNER_TEXT, 13.5, ui.FACE_SEMIBOLD, p.review_fg)
+            txt(mut v, "sub", "Not a diagnosis · the clinical decision is yours   ", 12.5, ui.FACE_REGULAR, p.review_fg)
         })
     })
 }
 
-/// Read-only banner for signed/released records (teal = locked, never green = "correct").
+/// Read-only banner for signed/released records (teal = locked).
 priv fn draw_locked_banner(mut v: ui.View<WorkstationMsg>, p: Pal) {
     let st = v.style(ui.Style {
         bg: .Some(p.released_bg),
         border_w: 1.0,
         border: .Some(ui.Color.mix_srgb(p.released_bg, p.released_fg, 0.5)),
-        radius: 8.0,
+        radius: 6.0,
         clip_children: true,
     })
     v.row("locked_banner", ui.Box { style: st, gap: 12.0, align: .Center }, |mut v| {
         let bar = v.style(ui.Style { bg: .Some(p.released_fg) })
         v.row("bar", ui.Box { style: bar, w: .Fixed(5.0), h: .Fixed(40.0) }, |mut _v| {})
         v.row("body", ui.Box { gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            txt(mut v, "t", "SIGNED RECORD · READ ONLY", 13.0, ui.FACE_SEMIBOLD, p.released_fg)
-            txt(mut v, "s", "Corrections require an addendum case   ", 12.0, ui.FACE_REGULAR, p.released_fg)
+            txt(mut v, "t", "SIGNED RECORD · READ ONLY", 13.5, ui.FACE_SEMIBOLD, p.released_fg)
+            txt(mut v, "s", "Corrections require an addendum case   ", 12.5, ui.FACE_REGULAR, p.released_fg)
         })
     })
 }
 
 priv fn draw_footer_hints(mut v: ui.View<WorkstationMsg>, s: WorkstationState, p: Pal) {
-    v.row("hints", ui.Box { gap: 18.0, align: .Center }, |mut v| {
+    let bar = v.style(ui.Style {
+        gradient: grad(p.foot_top, p.foot_bot),
+        border_w: 1.0,
+        border: .Some(p.divider),
+        pad: ui.Insets.xy(24.0, 8.0),
+    })
+    v.row("hints", ui.Box { style: bar, gap: 22.0, align: .Center }, |mut v| {
         match s.screen {
             .Queue => {
                 hint(mut v, "h1", "Up/Down · j/k", "select", p)
@@ -844,7 +1051,7 @@ priv fn draw_footer_hints(mut v: ui.View<WorkstationMsg>, s: WorkstationState, p
         }
         hint(mut v, "ht", "t", "theme", p)
         v.row("spacer", ui.Box { w: .Fill }, |mut _v| {})
-        txt(mut v, "status", s.status_banner, 12.0, ui.FACE_REGULAR, p.muted)
+        txt(mut v, "status", s.status_banner, 13.0, ui.FACE_REGULAR, p.text)
     })
 }
 
@@ -852,10 +1059,17 @@ priv fn draw_footer_hints(mut v: ui.View<WorkstationMsg>, s: WorkstationState, p
 // Screen 1 — Case Queue. Privacy by default: no complaint or note text is rendered here.
 // ---------------------------------------------------------------------------
 
-priv const COL_CASE: f32 = 120.0
-priv const COL_STATE: f32 = 160.0
-priv const COL_CONF: f32 = 120.0
-priv const COL_SRC: f32 = 122.0
+priv const COL_CASE: f32 = 130.0
+priv const COL_STATE: f32 = 180.0
+priv const COL_CONF: f32 = 140.0
+priv const COL_SRC: f32 = 140.0
+
+/// 12px header gutter (matches the row gap) with a centred 1px divider.
+priv fn head_gutter(mut v: ui.View<WorkstationMsg>, key: str, p: Pal) {
+    v.row(key, ui.Box { w: .Fixed(12.0), h: .Fixed(34.0), align: .Center, justify: .Center }, |mut v| {
+        vrule(mut v, "r", 34.0, p.divider)
+    })
+}
 
 priv fn draw_queue_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p: Pal) {
     let n = s.cases.len()
@@ -868,54 +1082,62 @@ priv fn draw_queue_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p
         }
     }
 
-    v.row("title_row", ui.Box { gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-        v.row("left", ui.Box { w: .Hug, gap: 12.0, align: .Center }, |mut v| {
-            txt(mut v, "title", "Case Queue", 22.0, ui.FACE_SEMIBOLD, p.text)
-            pill(mut v, "count", "${n} cases", p.muted, p.raised)
+    v.row("title_row", ui.Box { gap: 14.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.row("left", ui.Box { w: .Hug, gap: 14.0, align: .Center }, |mut v| {
+            txt(mut v, "title", "Case Queue", 26.0, ui.FACE_MEDIUM, p.text)
+            pill(mut v, "count", "${n} cases", p.review_fg, p.review_bg)
             if awaiting > 0u64 {
-                pill(mut v, "awaiting", "${awaiting} awaiting review", p.review_fg, p.review_bg)
+                pill(mut v, "awaiting", "${awaiting} awaiting review", p.review_fg, p.raised)
             }
         })
         btn(mut v, "open_case", "Open Case", "Enter", .Primary, n > 0u64, .OpenSelected, p)
     })
 
-    v.row("content", ui.Box { h: .Fill, gap: 14.0 }, |mut v| {
+    v.row("content", ui.Box { h: .Fill, gap: 16.0 }, |mut v| {
         let card = card_style(mut v, p)
-        v.col("queue_list", ui.Box { style: card, w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.all(8.0) }, |mut v| {
-            v.row("thead", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 8.0) }, |mut v| {
-                v.row("c1", ui.Box { w: .Fixed(COL_CASE) }, |mut v| { section_label(mut v, "t", "CASE", p) })
-                v.row("c2", ui.Box { w: .Fill }, |mut v| { section_label(mut v, "t", "SPECIALIST AGENT", p) })
-                v.row("c3", ui.Box { w: .Fixed(COL_STATE) }, |mut v| { section_label(mut v, "t", "STATE", p) })
-                v.row("c4", ui.Box { w: .Fixed(COL_CONF) }, |mut v| { section_label(mut v, "t", "CONFIDENCE", p) })
-                v.row("c5", ui.Box { w: .Fixed(COL_SRC) }, |mut v| { section_label(mut v, "t", "SOURCES", p) })
+        v.col("queue_list", ui.Box { style: card, w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets.all(14.0) }, |mut v| {
+            let head = v.style(ui.Style {
+                gradient: grad(p.head_top, p.head_bot),
+                border_w: 1.0,
+                border: .Some(p.border),
+                radius: 3.0,
             })
+            // Same widths and 12px gutters as the rows below, divider centred in each gutter.
+            v.row("thead", ui.Box { style: head, gap: 0.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0) }, |mut v| {
+                v.row("c1", ui.Box { w: .Fixed(COL_CASE), pad: ui.Insets.xy(0.0, 9.0) }, |mut v| { section_label(mut v, "t", "CASE", p) })
+                head_gutter(mut v, "d1", p)
+                v.row("c2", ui.Box { w: .Fill, pad: ui.Insets.xy(0.0, 9.0) }, |mut v| { section_label(mut v, "t", "SPECIALIST AGENT", p) })
+                head_gutter(mut v, "d2", p)
+                v.row("c3", ui.Box { w: .Fixed(COL_STATE), pad: ui.Insets.xy(0.0, 9.0) }, |mut v| { section_label(mut v, "t", "STATE", p) })
+                head_gutter(mut v, "d3", p)
+                v.row("c4", ui.Box { w: .Fixed(COL_CONF), pad: ui.Insets.xy(0.0, 9.0) }, |mut v| { section_label(mut v, "t", "CONFIDENCE", p) })
+                head_gutter(mut v, "d4", p)
+                v.row("c5", ui.Box { w: .Fixed(COL_SRC), pad: ui.Insets.xy(0.0, 9.0) }, |mut v| { section_label(mut v, "t", "SOURCES", p) })
+            })
+            v.col("spacer_top", ui.Box { h: .Fixed(10.0) }, |mut _v| {})
             for i in 0u64..n {
                 let .Some(c) = s.cases.get_view(i) else { continue }
                 let active = i == s.selected_idx
-                let base = if active { p.raised } else { p.surface }
                 let row_st = v.style(ui.Style {
-                    bg: .Some(base),
-                    hover_bg: .Some(ui.Color.mix_srgb(base, p.text, 0.05)),
-                    border_w: 1.0,
-                    border: .Some(if active { p.primary } else { p.surface }),
-                    radius: 6.0,
-                    clip_children: true,
+                    gradient: if active { grad(p.sel_top, p.sel_bot) } else { .None },
+                    hover_bg: .Some(if active { p.sel_bot } else { p.row_hover }),
+                    border_w: if active { 1.5 } else { 0.0 },
+                    border: .Some(if active { p.glow } else { p.border }),
+                    radius: 5.0,
                 })
-                v.row_ix(i, ui.Box { style: row_st, gap: 0.0, align: .Center }, |mut v| {
-                    v.on_click(.SelectIdx { idx: i })
-                    let accent = v.style(ui.Style { bg: .Some(if active { p.primary } else { base }) })
-                    v.row("accent", ui.Box { style: accent, w: .Fixed(4.0), h: .Fixed(58.0) }, |mut _v| {})
-                    v.row("cells", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 8.0) }, |mut v| {
+                v.col_ix(i, ui.Box { gap: 0.0 }, |mut v| {
+                    v.row("r", ui.Box { style: row_st, gap: 12.0, align: .Center, pad: ui.Insets.xy(20.0, 12.0) }, |mut v| {
+                        v.on_click(.SelectIdx { idx: i })
                         let cid = id_u64(c.patient_case.case_id.id())
                         let pid = id_u64(c.patient_case.patient_id.id())
-                        v.col("c1", ui.Box { w: .Fixed(COL_CASE), gap: 2.0 }, |mut v| {
-                            txt(mut v, "id", "Case #${cid}", 14.0, ui.FACE_SEMIBOLD, p.text)
-                            txt(mut v, "pt", "Patient #${pid}", 11.5, ui.FACE_REGULAR, p.muted)
+                        v.col("c1", ui.Box { w: .Fixed(COL_CASE), gap: 4.0 }, |mut v| {
+                            txt(mut v, "id", "Case #${cid}", 16.0, ui.FACE_MEDIUM, p.text)
+                            txt(mut v, "pt", "Patient #${pid}", 13.0, ui.FACE_REGULAR, p.muted)
                         })
-                        v.col("c2", ui.Box { w: .Fill, gap: 5.0 }, |mut v| {
+                        v.col("c2", ui.Box { w: .Fill, gap: 7.0 }, |mut v| {
                             agent_chip(mut v, "agent", orvexa.domain.AgentLabel.display(c.agent_label).to_owned(), p)
                             let vt = c.patient_case.vitals
-                            v.row("vitals", ui.Box { w: .Hug, gap: 12.0, align: .Center }, |mut v| {
+                            v.row("vitals", ui.Box { w: .Hug, gap: 16.0, align: .Center }, |mut v| {
                                 let adult = is_adult(c.patient_case.age_months.to_u64())
                                 vital_inline(mut v, "hr", "HR", "${vt.heart_rate.to_u64()}", adult && hr_flag(vt.heart_rate.to_u64()), p)
                                 vital_inline(mut v, "bp", "BP", "${vt.systolic_bp.to_u64()}/${vt.diastolic_bp.to_u64()}", adult && sbp_flag(vt.systolic_bp.to_u64()), p)
@@ -927,12 +1149,15 @@ priv fn draw_queue_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p
                         v.row("c4", ui.Box { w: .Fixed(COL_CONF) }, |mut v| { confidence_ladder(mut v, "conf", c.confidence, true, true, p) })
                         v.row("c5", ui.Box { w: .Fixed(COL_SRC) }, |mut v| { source_strip(mut v, "src", c.source_mask, p) })
                     })
+                    if !active && i + 1u64 != s.selected_idx {
+                        rule(mut v, "sep", p.divider)
+                    }
                 })
             }
             if n == 0u64 {
                 v.col("empty", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets.all(32.0) }, |mut v| {
-                    txt(mut v, "t", "Queue is empty", 15.0, ui.FACE_SEMIBOLD, p.text)
-                    txt(mut v, "s", "New intakes appear here once routed to a specialist agent.", 12.5, ui.FACE_REGULAR, p.muted)
+                    txt(mut v, "t", "Queue is empty", 16.0, ui.FACE_SEMIBOLD, p.text)
+                    txt(mut v, "s", "New intakes appear here once routed to a specialist agent.", 13.0, ui.FACE_REGULAR, p.muted)
                 })
             }
         })
@@ -941,53 +1166,48 @@ priv fn draw_queue_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, p
             draw_queue_preview(c, mut v, p)
         }
     })
-
-    draw_footer_hints(mut v, s, p)
 }
 
 priv fn draw_queue_preview(c: WorkstationCase, mut v: ui.View<WorkstationMsg>, p: Pal) {
     let card = card_style(mut v, p)
-    v.col("preview", ui.Box { style: card, w: .Fixed(360.0), h: .Fill, gap: 12.0 }, |mut v| {
+    v.col("preview", ui.Box { style: card, w: .Fixed(400.0), h: .Fill, gap: 12.0, pad: ui.Insets.all(20.0) }, |mut v| {
         let cid = id_u64(c.patient_case.case_id.id())
-        v.row("hdr", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-            v.col("t", ui.Box { w: .Hug, gap: 2.0 }, |mut v| {
+        v.row("hdr", ui.Box { gap: 8.0, align: .Start, justify: .SpaceBetween }, |mut v| {
+            v.col("t", ui.Box { w: .Hug, gap: 4.0 }, |mut v| {
                 section_label(mut v, "k", "SELECTED CASE", p)
-                txt(mut v, "id", "Case #${cid}", 18.0, ui.FACE_SEMIBOLD, p.text)
+                txt(mut v, "id", "Case #${cid}", 22.0, ui.FACE_MEDIUM, p.text)
             })
             let (lbl, fg, bg) = state_tone(c.lifecycle.state, p)
             pill(mut v, "st", lbl, fg, bg)
         })
         agent_chip(mut v, "agent", orvexa.domain.AgentLabel.display(c.agent_label).to_owned(), p)
 
-        v.col("conf", ui.Box { gap: 6.0 }, |mut v| {
+        v.col("conf", ui.Box { gap: 8.0 }, |mut v| {
             section_label(mut v, "k", "CONFIDENCE", p)
             confidence_ladder(mut v, "ladder", c.confidence, true, false, p)
         })
 
-        v.col("sources", ui.Box { gap: 6.0 }, |mut v| {
+        v.col("sources", ui.Box { gap: 8.0 }, |mut v| {
             section_label(mut v, "k", "EVIDENCE SOURCES", p)
             for i in 0u64..4u64 {
                 let src = ALL_SOURCES[i]
                 let ok = source_ok(c.source_mask, src)
                 v.row_ix(i, ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
-                    v.row("n", ui.Box { w: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                        if ok { dot(mut v, "d", 8.0, .Some(p.released_fg), p.released_fg) } else { dot(mut v, "d", 8.0, .None, p.missing_fg) }
-                        txt(mut v, "s", source_label(src).to_owned(), 12.5, ui.FACE_MEDIUM, p.text)
+                    v.row("n", ui.Box { w: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                        if ok { dot(mut v, "d", 10.0, .Some(p.info), p.info) } else { dot(mut v, "d", 10.0, .None, p.missing_fg) }
+                        txt(mut v, "s", source_label(src).to_owned(), 14.5, ui.FACE_REGULAR, p.text)
                     })
-                    txt(mut v, "r", if ok { "responded" } else { "unavailable · no records shown" }, 12.0, ui.FACE_REGULAR, if ok { p.muted } else { p.missing_fg })
+                    txt(mut v, "r", if ok { "responded" } else { "unavailable · no records shown" }, 13.0, ui.FACE_REGULAR, if ok { p.muted } else { p.missing_fg })
                 })
             }
         })
 
-        v.col("vitals", ui.Box { gap: 6.0 }, |mut v| {
+        v.col("vitals", ui.Box { gap: 8.0 }, |mut v| {
             section_label(mut v, "k", "VITALS", p)
             vitals_grid(mut v, "grid", c, false, p)
         })
 
-        let note = v.style(ui.Style { bg: .Some(p.raised), radius: 6.0, pad: ui.Insets.xy(10.0, 8.0) })
-        v.row("privacy", ui.Box { style: note }, |mut v| {
-            txt(mut v, "t", "Clinical notes stay hidden in the queue. Open the case to view them.", 11.5, ui.FACE_REGULAR, p.muted)
-        })
+        info_note(mut v, "privacy", "Clinical notes stay hidden in the queue. Open the case to view them.", p)
     })
 }
 
@@ -1117,7 +1337,6 @@ priv fn draw_review_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, 
             btn(mut v, "review_sign_btn", "Review & Sign", "Enter", .Primary, true, .BeginSignOff, p)
         }
     })
-    draw_footer_hints(mut v, s, p)
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,7 +1470,6 @@ priv fn draw_signoff_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>,
             btn(mut v, "sign_release_btn", "Sign & Release", "Enter", .Primary, s.attestation_confirmed, .ConfirmSignAndRelease, p)
         }
     })
-    draw_footer_hints(mut v, s, p)
 }
 
 /// Shared `pkg/ui` `draw` function compiled into both native `orvexa.app` and WASM `orvexa.web`.
@@ -1259,61 +1477,72 @@ priv fn draw_signoff_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>,
 /// `pkg/ui/routing/authority.blood` keeps them mounted across screen transitions (see DECISIONS.md D-008).
 pub fn draw(s: WorkstationState, mut v: ui.View<WorkstationMsg>) {
     let locked = selected_locked(s)
-    match s.screen {
-        .Queue => {
-            v.key(ui.KeyIn.Up, ui.Mods {}, .MoveUp)
-            v.key(ui.KeyIn.Down, ui.Mods {}, .MoveDown)
-            v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, .MoveUp)
-            v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods {}, .MoveDown)
-            v.key(ui.KeyIn.Enter, ui.Mods {}, .OpenSelected)
-        }
-        .Review => {
-            v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToQueue)
-            if locked {
-                // Read-only record: only navigation is bound.
-            } else if !s.editing_note {
-                v.key(ui.KeyIn.Enter, ui.Mods {}, .BeginSignOff)
-                v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .ToggleEditNote)
-                v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .RejectCase)
-            } else {
-                v.key(ui.KeyIn.Enter, ui.Mods {}, .ToggleEditNote)
+    if s.menu_open > 0u64 {
+        // An open menu owns the keyboard: Esc closes it, nothing else fires underneath.
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
+    } else {
+        match s.screen {
+            .Queue => {
+                v.key(ui.KeyIn.Up, ui.Mods {}, .MoveUp)
+                v.key(ui.KeyIn.Down, ui.Mods {}, .MoveDown)
+                v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, .MoveUp)
+                v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods {}, .MoveDown)
+                v.key(ui.KeyIn.Enter, ui.Mods {}, .OpenSelected)
             }
-            if !locked {
-                v.key(ui.KeyIn.F { n: 8u8 }, ui.Mods {}, .RejectCase)
-            }
-        }
-        .SignOff => {
-            if locked {
+            .Review => {
                 v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToQueue)
-                v.key(ui.KeyIn.Enter, ui.Mods {}, .BackToQueue)
-            } else {
-                v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToReview)
-                v.key(ui.KeyIn.Space, ui.Mods {}, .ToggleAttestation)
-                v.key(ui.KeyIn.Enter, ui.Mods {}, .ConfirmSignAndRelease)
+                if locked {
+                    // Read-only record: only navigation is bound.
+                } else if !s.editing_note {
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, .BeginSignOff)
+                    v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .ToggleEditNote)
+                    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .RejectCase)
+                } else {
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, .ToggleEditNote)
+                }
+                if !locked {
+                    v.key(ui.KeyIn.F { n: 8u8 }, ui.Mods {}, .RejectCase)
+                }
+            }
+            .SignOff => {
+                if locked {
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToQueue)
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, .BackToQueue)
+                } else {
+                    v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToReview)
+                    v.key(ui.KeyIn.Space, ui.Mods {}, .ToggleAttestation)
+                    v.key(ui.KeyIn.Enter, ui.Mods {}, .ConfirmSignAndRelease)
+                }
             }
         }
-    }
-    if !s.editing_note {
-        v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .ToggleTheme)
+        if !s.editing_note {
+            v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods {}, .ToggleTheme)
+        }
     }
     let p = palette(s.light_theme)
-    let root = v.style(ui.Style {
-        bg: .Some(p.canvas),
-        pad: ui.Insets.all(16.0),
-    })
-    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }, |mut v| {
-        draw_app_bar(s, mut v, p)
-        match s.screen {
-            .Queue => draw_queue_screen(s, mut v, p),
-            .Review => draw_review_screen(s, mut v, p),
-            .SignOff => draw_signoff_screen(s, mut v, p),
+    let root = v.style(ui.Style { bg: .Some(p.canvas_bot), gradient: grad(p.canvas_top, p.canvas_bot) })
+    v.stack("root", ui.Box { h: .Fill, style: root }, |mut v| {
+        v.col("main", ui.Box { h: .Fill, gap: 0.0 }, |mut v| {
+            draw_menu_bar(s, mut v, p)
+            draw_app_bar(s, mut v, p)
+            v.col("body", ui.Box { h: .Fill, gap: 16.0, pad: ui.Insets.xy(24.0, 18.0) }, |mut v| {
+                match s.screen {
+                    .Queue => draw_queue_screen(s, mut v, p),
+                    .Review => draw_review_screen(s, mut v, p),
+                    .SignOff => draw_signoff_screen(s, mut v, p),
+                }
+            })
+            draw_footer_hints(mut v, s, p)
+        })
+        if s.menu_open > 0u64 {
+            draw_menu_dropdown(s, mut v, p)
         }
     })
 }
 
 /// Stable widget path of the amendment field; tests and focus commands share it.
 pub fn amend_field_id() -> ui.Id {
-    ui.key("root").child("panes").child("left").child("amend_box").child("amend_field")
+    ui.key("root").child("main").child("body").child("panes").child("left").child("amend_box").child("amend_field")
 }
 
 priv fn build_amended_summary(orig: orvexa.domain.PhiText, note: str) -> orvexa.domain.PhiText {
@@ -1435,7 +1664,24 @@ priv fn reject_selected_case(mut s: WorkstationState) {
 
 /// Applies one `WorkstationMsg` to `s` (shared pure state transition core).
 pub fn apply_msg(mut s: WorkstationState, move msg: WorkstationMsg) {
+    let keeps_menu = match msg {
+        .ToggleMenu { idx: _ } => true,
+        _ => false,
+    }
+    if !keeps_menu {
+        s.menu_open = 0u64
+    }
     match move msg {
+        .ToggleMenu { idx } => {
+            s.menu_open = if s.menu_open == idx || idx > 5u64 { 0u64 } else { idx }
+        }
+        .CloseMenu => {}
+        .ShowAbout => {
+            s.status_banner = "Orvexa decision support · not a diagnosis · every release needs a clinician signature"
+        }
+        .Quit => {
+            s.quit_requested = true
+        }
         .ToggleTheme => {
             s.light_theme = !s.light_theme
         }
@@ -1475,7 +1721,7 @@ pub fn apply_msg(mut s: WorkstationState, move msg: WorkstationMsg) {
         }
         .ToggleEditNote => {
             // A signed/released record is immutable: never open the amendment editor on it.
-            if !selected_locked(s) || s.editing_note {
+            if (s.screen is .Review && !selected_locked(s)) || s.editing_note {
                 s.editing_note = !s.editing_note
             }
         }
@@ -1508,6 +1754,9 @@ pub fn on(mut s: WorkstationState, move msg: WorkstationMsg, move cmds: ui.Cmds<
     if !was_editing && s.editing_note {
         cmds.focus(amend_field_id())
     }
+    if s.quit_requested {
+        cmds.quit()
+    }
     move cmds
 }
 
@@ -1517,5 +1766,8 @@ pub fn on_runner(mut s: WorkstationState, move msg: WorkstationMsg, mut cmds: ui
     apply_msg(mut s, move msg)
     if !was_editing && s.editing_note {
         cmds.focus(amend_field_id())
+    }
+    if s.quit_requested {
+        cmds.quit()
     }
 }

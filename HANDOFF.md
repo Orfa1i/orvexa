@@ -97,3 +97,13 @@ Applied DESIGN_BLUEPRINT.md §C to the shared `pkg/ui` workstation (desktop + wa
 - Window default 1280x820. Amendment field path centralised in `amend_field_id()` (layout moved it under `panes/left`).
 - Verified: `blood check` ok, `blood lint` 0, `blood test --all-reaching` 53/53, `--release --skip-tag vm` 52/52; rebuilt `dist/orvexa-app.exe` + `web/dist/orvexa_web.wasm`; screenshots of every screen in both themes, including the release flow and the locked review.
 - Not done: the web canvas painter (`web/app.js`) was not re-screenshotted in a browser; the inline `<style>` CSP issue in `web/index.html` is still open; and there is no motion/transition tokens pass yet.
+
+## 7. Session 2026-12-29 (d): "Glass teal" look matched to user reference mock
+
+- User supplied a reference mock (Gemini-generated, Windows Aero-style). Re-skinned `ui_shared/workstation.blood` to match it with native `pkg/ui` features: `ui.Style.gradient` (`ui.Gradient { from, to, vertical }`) and translucent `ui.Color.from_rgb(rgb, alpha)` panels over a vertical canvas gradient.
+- Added a **working menu bar** (File / Edit / View / Tools / Help). `WorkstationState.menu_open`, messages `ToggleMenu`, `CloseMenu`, `ShowAbout`, `Quit` (`cmds.quit()` in `on` / `on_runner`). Any other message closes the menu. Esc closes it. Clicking outside closes it. Edit and Tools entries are dimmed and inert where they don't apply.
+- Added a segmented stepper with › separators, glass header chips, a table header with column dividers aligned to the row gutters (`head_gutter`), a glowing selected row, orange flagged vital tiles with a `! HIGH` / `! LOW` badge, an info note, and a full-width footer bar.
+- **Deviation from the blueprint, at the user's request:** High-confidence bars are now green, as in the mock. Every other blueprint rule still holds: released records are teal/locked; every state has a label as well as a colour; agents are chips.
+- Default window is now 1500×960 (the screen is 1920×1032). `amend_field_id()` path is now `root/main/body/panes/left/amend_box/amend_field`.
+- Not reproduced: the mock's curved aurora light streaks (`pkg/ui` has no path/rotation drawing in the API used here), the shield-shaped logo, and the icons in the chips.
+- Verified: check ok, lint 0, 54/54 debug, 53/53 release. Screenshots of Queue, Review and Sign-off, plus a real mouse click on View → Light theme (the theme toggled and the menu closed).

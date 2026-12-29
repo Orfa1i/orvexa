@@ -74,3 +74,30 @@ test "adult-only vital flags never apply to paediatric ages" {
     assert temp_flag(384u64)
     assert !temp_flag(371u64)
 }
+
+test "menu bar opens, closes on any action, and gates edit actions by screen" {
+    let s = sample_workstation_state()
+    apply_msg(mut s, .ToggleMenu { idx: 3u64 })
+    assert s.menu_open == 3u64
+    apply_msg(mut s, .ToggleMenu { idx: 3u64 })
+    assert s.menu_open == 0u64
+    apply_msg(mut s, .ToggleMenu { idx: 9u64 })
+    assert s.menu_open == 0u64
+
+    apply_msg(mut s, .ToggleMenu { idx: 3u64 })
+    apply_msg(mut s, .ToggleTheme)
+    assert s.light_theme
+    assert s.menu_open == 0u64
+
+    // Edit > Amend note is inert outside the review screen.
+    apply_msg(mut s, .ToggleEditNote)
+    assert !s.editing_note
+    apply_msg(mut s, .OpenSelected)
+    apply_msg(mut s, .ToggleEditNote)
+    assert s.editing_note
+
+    apply_msg(mut s, .ToggleMenu { idx: 1u64 })
+    apply_msg(mut s, .Quit)
+    assert s.quit_requested
+    assert s.menu_open == 0u64
+}
