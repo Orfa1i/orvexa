@@ -4,6 +4,10 @@ namespace orvexa.store
 @derive(Copy, Eq, Hash, Show, std.Json)
 pub enum StoreError {
     TenantMismatch,
+    /// Optimistic-concurrency failure: the caller's `CaseLifecycle.version` is not the stored one (P-7).
+    StaleVersion,
+    /// Write would mutate a `Signed` / `Released` record other than `Signed -> Released` (P-2).
+    ImmutableRecord,
     NotFound,
     Conflict,
     InvalidTransaction,
@@ -158,7 +162,7 @@ pub fn TenantScope.select_case_by_id(
     let tid_i64 = checked_u64_to_i64(scope.tenant_id.id())?
     let cid_i64 = checked_u64_to_i64(case_id.id())?
     let b = sql.begin(2u64, 192u64)
-    b.lit("SELECT tenant_id, case_id, patient_id, age_months, heart_rate, systolic_bp, diastolic_bp, spo2, resp_rate, temp_tenths_c, chief_complaint_enc, clinical_notes_enc, suspected_icd10, state, assigned_agent, retry_count, idempotency_key, created_at_ns, updated_at_ns FROM cases WHERE tenant_id = ")
+    b.lit("SELECT tenant_id, case_id, patient_id, age_months, heart_rate, systolic_bp, diastolic_bp, spo2, resp_rate, temp_tenths_c, chief_complaint_enc, clinical_notes_enc, suspected_icd10, state, assigned_agent, retry_count, idempotency_key, created_at_ns, updated_at_ns, version FROM cases WHERE tenant_id = ")
     b.val(tid_i64)
     b.lit(" AND case_id = ")
     b.val(cid_i64)
@@ -173,7 +177,7 @@ pub fn TenantScope.select_cases_page(
     let tid_i64 = checked_u64_to_i64(scope.tenant_id.id())?
     let lim_i64 = limit.to_u64().to_i64()
     let b = sql.begin(2u64, 128u64)
-    b.lit("SELECT tenant_id, case_id, state, assigned_agent, retry_count FROM cases WHERE tenant_id = ")
+    b.lit("SELECT tenant_id, case_id, state, assigned_agent, retry_count, version FROM cases WHERE tenant_id = ")
     b.val(tid_i64)
     b.lit(" ORDER BY case_id ASC LIMIT ")
     b.val(lim_i64)
@@ -221,7 +225,7 @@ pub fn TenantScope.upsert_case(
     }
 
     let b = sql.begin(19u64, 384u64)
-    b.lit("INSERT INTO cases (tenant_id, case_id, patient_id, age_months, heart_rate, systolic_bp, diastolic_bp, spo2, resp_rate, temp_tenths_c, chief_complaint_enc, clinical_notes_enc, suspected_icd10, state, assigned_agent, retry_count, idempotency_key, created_at_ns, updated_at_ns) VALUES (")
+    b.lit("INSERT INTO cases (tenant_id, case_id, patient_id, age_months, heart_rate, systolic_bp, diastolic_bp, spo2, resp_rate, temp_tenths_c, chief_complaint_enc, clinical_notes_enc, suspected_icd10, state, assigned_agent, retry_count, idempotency_key, created_at_ns, updated_at_ns, version) VALUES (")
     b.val(tid_i64)
     b.lit(", ")
     b.val(cid_i64)
@@ -259,8 +263,15 @@ pub fn TenantScope.upsert_case(
     b.val(now_i64)
     b.lit(", ")
     b.val(now_i64)
-    b.lit(") ON CONFLICT (tenant_id, case_id) DO UPDATE SET state = EXCLUDED.state, assigned_agent = EXCLUDED.assigned_agent, retry_count = EXCLUDED.retry_count, updated_at_ns = EXCLUDED.updated_at_ns WHERE cases.tenant_id = ")
+    b.lit(", ")
+    b.val((lc.version + 1u64).to_i64())
+    // P-7 / P-2: the conflict update applies only when the stored version matches the caller's
+    // and the row is not Signed/Released (except Signed -> Released). Zero rows => StaleVersion.
+    b.lit(") ON CONFLICT (tenant_id, case_id) DO UPDATE SET state = EXCLUDED.state, assigned_agent = EXCLUDED.assigned_agent, retry_count = EXCLUDED.retry_count, updated_at_ns = EXCLUDED.updated_at_ns, version = EXCLUDED.version WHERE cases.tenant_id = ")
     b.val(tid_i64)
+    b.lit(" AND cases.version = ")
+    b.val(lc.version.to_i64())
+    b.lit(" AND (cases.state NOT IN ('Signed', 'Released') OR (cases.state = 'Signed' AND EXCLUDED.state = 'Released'))")
     ScopedQuery { tenant_id: scope.tenant_id, query: b.finish() }
 }
 
@@ -289,10 +300,15 @@ pub fn TenantScope.update_lifecycle(
     b.val(lc.retry_count.to_u64().to_i64())
     b.lit(", updated_at_ns = ")
     b.val(now_i64)
-    b.lit(" WHERE tenant_id = ")
+    b.lit(", version = version + 1 WHERE tenant_id = ")
     b.val(tid_i64)
     b.lit(" AND case_id = ")
     b.val(cid_i64)
+    b.lit(" AND version = ")
+    b.val(lc.version.to_i64())
+    b.lit(" AND (state NOT IN ('Signed', 'Released') OR (state = 'Signed' AND ")
+    b.val(assessment_state_code(lc.state))
+    b.lit(" = 'Released'))")
     ScopedQuery { tenant_id: scope.tenant_id, query: b.finish() }
 }
 

@@ -549,3 +549,53 @@ test "Gate 6 total knowledge failure transitions to Failed without fabricating c
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// P-3: no committed state change without an audit record
+// ---------------------------------------------------------------------------
+
+priv layer AuditStore.AlwaysFails: orvexa.audit.AuditStore {
+    fn append_chained(
+        tenant_id: orvexa.domain.TenantId,
+        case_id: orvexa.domain.CaseId,
+        clinician_id: Option<orvexa.domain.ClinicianId>,
+        timestamp_ns: orvexa.domain.EpochNs,
+        kind: orvexa.domain.AuditEventKind,
+        payload_hash: orvexa.domain.HashDigest,
+    ) -> orvexa.audit.AuditRecord fails { orvexa.audit.AuditError } {
+        fail .BackendFailed
+    }
+    fn list_for_tenant(tenant_id: orvexa.domain.TenantId) -> Vec<orvexa.audit.AuditRecord> fails { orvexa.audit.AuditError } {
+        fail .BackendFailed
+    }
+    fn head_for_tenant(tenant_id: orvexa.domain.TenantId) -> (u64, orvexa.domain.HashDigest) fails { orvexa.audit.AuditError } {
+        fail .BackendFailed
+    }
+}
+
+test "P-3 audit append failure rolls back the state change and surfaces AuditFailure" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(41))
+    let now0 = orvexa.domain.EpochNs(1_700_000_000_000_000_000)
+    let scope = orvexa.store.TenantScope.from_auth(tid, now0)
+    let pcase = make_pipeline_case(41u64, 4101u64, 540u16, 98u8, 78u16, 122u16, "CANARY_PHI_P3 dyspepsia", .Some("K21.9"))
+    let cid = pcase.case_id
+
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Log.Fake,
+        orvexa.effects.AuditSink.Fake,
+        orvexa.store.Store.Memory,
+        AuditStore.AlwaysFails,
+    } {
+        let res = try intake_case(scope, pcase, .Some("idem-p3"))
+        let audit_failed: bool = match res {
+            .Err(e) => e is .AuditFailure { .. },
+            .Ok(_) => false,
+        }
+        assert audit_failed
+        // The intake was staged but must not be committed: nothing persisted, no open tx.
+        assert orvexa.store.load_case_once(scope, cid)?.is_none()
+        assert orvexa.store.StoreMemoryCtrl.active_tx_count() == 0u64
+    }
+}

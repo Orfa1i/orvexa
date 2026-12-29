@@ -356,3 +356,129 @@ test "EffectsDb.FromStore integrates orvexa.effects stub pipeline with Store.Mem
         assert StoreMemoryCtrl.active_tx_count() == 0u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// P-7 / P-2: optimistic concurrency and signed-record immutability
+// ---------------------------------------------------------------------------
+
+priv fn save_lc_is_err(
+    scope: TenantScope,
+    lc: orvexa.domain.CaseLifecycle,
+    now_ns: orvexa.domain.EpochNs,
+    want: StoreError,
+) -> bool needs { Store } fails { StoreError } {
+    let tx = begin_tx(scope, .Immediate)?
+    let got: Option<StoreError> = try {
+        let _ = tx.save_lifecycle(scope, lc, now_ns)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    DbTx.rollback_quiet(move tx)
+    match got {
+        .Some(e) => e == want,
+        .None => false,
+    }
+}
+
+priv fn stored_lc(scope: TenantScope, cid: orvexa.domain.CaseId) -> orvexa.domain.CaseLifecycle needs { Store } fails { StoreError } {
+    let .Some(sc) = load_case_once(scope, cid)? else {
+        fail .NotFound
+    }
+    sc.lifecycle
+}
+
+priv fn commit_is_stale(move tx: DbTx) -> bool needs { Store } {
+    match (try DbTx.commit(move tx)) {
+        .Ok(_) => false,
+        .Err(e) => e == StoreError.StaleVersion,
+    }
+}
+
+test "P-7 store rejects stale versions and the second of two concurrent writers" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(31))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(3101))
+    let now_ns = orvexa.domain.EpochNs(1_700_000_000_000_000_500)
+    let scope = TenantScope.from_auth(tid, now_ns)
+
+    provide { Store.Memory } {
+        let pcase = make_store_test_case(tid, cid, "P7")
+        let lc0 = orvexa.domain.CaseLifecycle.new(cid, tid)
+        assert lc0.version == 0u64
+
+        // First write advances 0 -> 1 and the returned lifecycle carries the new version.
+        let saved = save_case_once(scope, pcase, lc0, .None, now_ns)?
+        assert saved.version == 1u64
+        assert stored_lc(scope, cid)?.version == 1u64
+
+        // Re-sending the version-0 snapshot (a late retry) is rejected.
+        assert save_lc_is_err(scope, lc0, now_ns, StoreError.StaleVersion)?
+
+        // Two writers both based on v1: the first commit wins, the second fails at commit.
+        let routed = orvexa.domain.CaseLifecycle.transition(saved.clone(), .Routed)?
+        let tx1 = begin_tx(scope, .Immediate)?
+        let tx2 = match (try begin_tx(scope, .Immediate)) {
+            .Ok(t) => t,
+            .Err(e) => {
+                DbTx.rollback_quiet(move tx1)
+                fail e
+            },
+        }
+        let staged1 = match (try tx1.save_lifecycle(scope, routed.clone(), now_ns)) {
+            .Ok(v) => v,
+            .Err(e) => {
+                DbTx.rollback_quiet(move tx1)
+                DbTx.rollback_quiet(move tx2)
+                fail e
+            },
+        }
+        let staged2_ok: bool = (try tx2.save_lifecycle(scope, routed, now_ns)).is_ok()
+        assert staged1.version == 2u64
+        assert staged2_ok
+        let first_ok: bool = (try DbTx.commit(move tx1)).is_ok()
+        let second_stale: bool = commit_is_stale(move tx2)
+        assert first_ok
+        assert second_stale
+        assert stored_lc(scope, cid)?.version == 2u64
+        assert StoreMemoryCtrl.active_tx_count() == 0u64
+    }
+}
+
+test "P-2 store refuses any mutation of a Signed or Released record except Signed -> Released" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(32))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(3201))
+    let now_ns = orvexa.domain.EpochNs(1_700_000_000_000_000_600)
+    let scope = TenantScope.from_auth(tid, now_ns)
+
+    provide { Store.Memory } {
+        let pcase = make_store_test_case(tid, cid, "P2")
+        let v1 = save_case_once(scope, pcase, orvexa.domain.CaseLifecycle.new(cid, tid), .None, now_ns)?
+
+        // Store-level guard is independent of domain transitions: force a Signed row.
+        let signed_in = orvexa.domain.CaseLifecycle { case_id: cid, tenant_id: tid, state: .Signed, version: v1.version }
+        let signed = save_case_once(scope, pcase, signed_in, .None, now_ns)?
+        assert signed.version == 2u64
+
+        // Stale-retry style overwrite back to InReview (correct version) -> ImmutableRecord.
+        let back = orvexa.domain.CaseLifecycle { case_id: cid, tenant_id: tid, state: .InReview, version: signed.version }
+        assert save_lc_is_err(scope, back, now_ns, StoreError.ImmutableRecord)?
+
+        // Signed -> Released with identical payload is the only accepted write.
+        let rel_in = orvexa.domain.CaseLifecycle { case_id: cid, tenant_id: tid, state: .Released, version: signed.version }
+        let released = save_case_once(scope, pcase, rel_in, .None, now_ns)?
+        assert released.version == 3u64
+
+        // Released is terminal: even Released -> Released is refused.
+        let again = orvexa.domain.CaseLifecycle { case_id: cid, tenant_id: tid, state: .Released, version: released.version }
+        assert save_lc_is_err(scope, again, now_ns, StoreError.ImmutableRecord)?
+        assert stored_lc(scope, cid)?.state is .Released
+    }
+}
+
+test "P-7/P-2 migration 002 adds version column and immutability triggers" {
+    assert MIGRATIONS.len() == 2u64
+    assert MIGRATION_002_SQL.contains("ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL")
+    assert MIGRATION_002_SQL.contains("BEFORE UPDATE ON cases")
+    assert MIGRATION_002_SQL.contains("$$ LANGUAGE plpgsql")
+    assert MIGRATION_002_SQL.contains("BEFORE UPDATE OR DELETE ON clinician_signatures")
+}

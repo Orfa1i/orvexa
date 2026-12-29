@@ -204,12 +204,56 @@ priv fn record_ticket_ok(
     }
 }
 
-priv fn record_ticket_failure_best_effort(
+/// Records a step failure and returns the error the caller must fail with (P-3, R-05).
+///
+/// The audit write is no longer best-effort: if the failure record itself cannot be appended,
+/// `AuditFailure` replaces `err`, so a broken audit log fails closed instead of being swallowed.
+priv fn record_ticket_failure(
     move ticket: orvexa.audit.AuditTicket,
     payload_hash: orvexa.domain.HashDigest,
+    err: PipelineError,
     clinician_id: Option<orvexa.domain.ClinicianId> = .None,
-) needs { orvexa.audit.AuditStore, orvexa.effects.Clock, orvexa.effects.AuditSink } {
-    let _ = (try orvexa.audit.AuditTicket.record_failure(move ticket, payload_hash, clinician_id)).ok()
+) -> PipelineError needs { orvexa.audit.AuditStore, orvexa.effects.Clock, orvexa.effects.AuditSink } {
+    match (try orvexa.audit.AuditTicket.record_failure(move ticket, payload_hash, clinician_id)) {
+        .Ok(_) => err,
+        .Err(aerr) => .AuditFailure { err: aerr },
+    }
+}
+
+/// Appends the success audit record for a staged write, then commits it (P-3).
+///
+/// Guarantees "no committed state change without an audit record":
+/// - audit append fails -> transaction rolled back, `AuditFailure` returned;
+/// - commit fails       -> compensating `PipelineFailed` record appended strictly, store error returned.
+priv fn record_ticket_ok_commit(
+    move tx: orvexa.store.DbTx,
+    move ticket: orvexa.audit.AuditTicket,
+    kind: orvexa.domain.AuditEventKind,
+    payload_hash: orvexa.domain.HashDigest,
+    clinician_id: Option<orvexa.domain.ClinicianId> = .None,
+) -> orvexa.audit.AuditRecord needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+} fails { PipelineError } {
+    let tid = orvexa.audit.AuditTicket.tenant_id(ticket)
+    let cid = orvexa.audit.AuditTicket.case_id(ticket)
+    let step = orvexa.audit.AuditTicket.step_state(ticket)
+    let rec = match (try orvexa.audit.AuditTicket.record_ok(move ticket, kind, payload_hash, clinician_id)) {
+        .Ok(r) => r,
+        .Err(aerr) => {
+            orvexa.store.DbTx.rollback_quiet(move tx)
+            fail .AuditFailure { err: aerr }
+        },
+    }
+    match (try orvexa.store.DbTx.commit(move tx)) {
+        .Ok(_) => rec,
+        .Err(serr) => {
+            let comp = orvexa.audit.begin_step(tid, cid, step)
+            fail record_ticket_failure(move comp, payload_hash, .StoreFailure { err: serr }, clinician_id)
+        },
+    }
 }
 
 priv fn save_case_with_tx(
@@ -250,6 +294,53 @@ priv fn save_lifecycle_with_tx(
         err => fail .StoreFailure { err },
     }
     res
+}
+
+/// Stages a write in an open linear `DbTx` and returns it uncommitted (P-3).
+/// The caller must consume the transaction, normally via `record_ticket_ok_commit`.
+priv fn save_case_pending(
+    scope: orvexa.store.TenantScope,
+    pcase: orvexa.domain.PatientCase,
+    lc: orvexa.domain.CaseLifecycle,
+    idempotency_key: Option<str>,
+    now_ns: orvexa.domain.EpochNs,
+) -> (orvexa.domain.CaseLifecycle, orvexa.store.DbTx) needs { orvexa.store.Store } fails { PipelineError } {
+    let tx = try {
+        orvexa.store.begin_tx(scope, .Immediate)?
+    } catch {
+        err => fail .StoreFailure { err },
+    }
+    let res = try {
+        tx.save_case(scope, pcase, lc, idempotency_key, now_ns)?
+    } catch {
+        err => {
+            orvexa.store.DbTx.rollback_quiet(move tx)
+            fail .StoreFailure { err }
+        },
+    }
+    (res, move tx)
+}
+
+/// Lifecycle-only variant of `save_case_pending`.
+priv fn save_lifecycle_pending(
+    scope: orvexa.store.TenantScope,
+    lc: orvexa.domain.CaseLifecycle,
+    now_ns: orvexa.domain.EpochNs,
+) -> (orvexa.domain.CaseLifecycle, orvexa.store.DbTx) needs { orvexa.store.Store } fails { PipelineError } {
+    let tx = try {
+        orvexa.store.begin_tx(scope, .Immediate)?
+    } catch {
+        err => fail .StoreFailure { err },
+    }
+    let res = try {
+        tx.save_lifecycle(scope, lc, now_ns)?
+    } catch {
+        err => {
+            orvexa.store.DbTx.rollback_quiet(move tx)
+            fail .StoreFailure { err }
+        },
+    }
+    (res, move tx)
 }
 
 priv fn transition_lifecycle(
@@ -299,21 +390,19 @@ pub fn intake_case(
     let ticket = orvexa.audit.begin_step(tid, cid, .Intake)
 
     if !orvexa.domain.Vitals.is_hemodynamically_consistent(pcase.vitals) {
-        record_ticket_failure_best_effort(move ticket, ph)
-        fail .DomainViolation { err: .InvalidVitals }
+        fail record_ticket_failure(move ticket, ph, .DomainViolation { err: .InvalidVitals })
     }
 
     let now_ns = orvexa.effects.Clock.now_ns()
     let lc0 = orvexa.domain.CaseLifecycle.new(cid, tid)
-    let saved = try {
-        save_case_with_tx(scope, pcase, lc0, idempotency_key, now_ns)?
+    let (saved, ptx) = try {
+        save_case_pending(scope, pcase, lc0, idempotency_key, now_ns)?
     } catch {
         err => {
-            record_ticket_failure_best_effort(move ticket, ph)
-            fail err
+            fail record_ticket_failure(move ticket, ph, err)
         },
     }
-    let _ = record_ticket_ok(move ticket, .CaseIntaken, ph)?
+    let _ = record_ticket_ok_commit(move ptx, move ticket, .CaseIntaken, ph)?
     orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "case_intaken")
     saved
 }
@@ -337,16 +426,15 @@ pub fn route_case(
     let ticket = orvexa.audit.begin_step(tid, cid, .Routed)
     let decision = orvexa.agents.classify_case(pcase)
 
-    let lc_routed = try {
+    let (lc_routed, ptx) = try {
         let next_lc = transition_lifecycle(move lc, .Routed)?
-        save_lifecycle_with_tx(scope, next_lc, orvexa.effects.Clock.now_ns())?
+        save_lifecycle_pending(scope, next_lc, orvexa.effects.Clock.now_ns())?
     } catch {
         err => {
-            record_ticket_failure_best_effort(move ticket, ph)
-            fail err
+            fail record_ticket_failure(move ticket, ph, err)
         },
     }
-    let _ = record_ticket_ok(move ticket, .StateChanged { from: from_state, to: .Routed }, ph)?
+    let _ = record_ticket_ok_commit(move ptx, move ticket, .StateChanged { from: from_state, to: .Routed }, ph)?
     orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "case_routed")
     (lc_routed, decision)
 }
@@ -374,27 +462,25 @@ pub fn assign_specialist_agent(
         acquire_agent_lease(book, tid, cid, decision.agent_label, now_ns)?
     } catch {
         err => {
-            record_ticket_failure_best_effort(move ticket, ph)
-            fail err
+            fail record_ticket_failure(move ticket, ph, err)
         },
     }
 
-    let lc_assigned = try {
+    let (lc_assigned, ptx) = try {
         let next_lc = transition_lifecycle(
             move lc,
             .Assigned,
             orvexa.domain.TransitionPayload { agent: .Some(decision.agent_label) },
         )?
-        save_lifecycle_with_tx(scope, next_lc, now_ns)?
+        save_lifecycle_pending(scope, next_lc, now_ns)?
     } catch {
         err => {
             AgentLease.release(move lease, book)
-            record_ticket_failure_best_effort(move ticket, ph)
-            fail err
+            fail record_ticket_failure(move ticket, ph, err)
         },
     }
     let _ = try {
-        record_ticket_ok(move ticket, .StateChanged { from: .Routed, to: .Assigned }, ph)?
+        record_ticket_ok_commit(move ptx, move ticket, .StateChanged { from: .Routed, to: .Assigned }, ph)?
     } catch {
         err => {
             AgentLease.release(move lease, book)
@@ -461,18 +547,17 @@ pub fn retrieve_synthesize_to_review(
         },
     }
     let t_ret = orvexa.audit.begin_step(tid, cid, .Retrieving)
-    let lc_ret = try {
+    let (lc_ret, ptx) = try {
         let next_lc = transition_lifecycle(move lc, .Retrieving)?
-        save_lifecycle_with_tx(scope, next_lc, orvexa.effects.Clock.now_ns())?
+        save_lifecycle_pending(scope, next_lc, orvexa.effects.Clock.now_ns())?
     } catch {
         err => {
             AgentLease.release(move lease, book)
-            record_ticket_failure_best_effort(move t_ret, ret_ph)
-            fail err
+            fail record_ticket_failure(move t_ret, ret_ph, err)
         },
     }
     let _ = try {
-        record_ticket_ok(move t_ret, .StateChanged { from: .Assigned, to: .Retrieving }, ret_ph)?
+        record_ticket_ok_commit(move ptx, move t_ret, .StateChanged { from: .Assigned, to: .Retrieving }, ret_ph)?
     } catch {
         err => {
             AgentLease.release(move lease, book)
@@ -513,9 +598,9 @@ pub fn retrieve_synthesize_to_review(
         .Ok(out) => move out,
         .Err(kerr) => {
             AgentLease.release(move lease, book)
-            record_ticket_failure_best_effort(move t_syn, syn_fail_ph)
+            let step_err = record_ticket_failure(move t_syn, syn_fail_ph, .KnowledgeFailure { err: kerr })
             persist_failed_state(scope, move lc_fail_copy, orvexa.effects.Clock.now_ns())
-            fail .KnowledgeFailure { err: kerr }
+            fail step_err
         },
     }
 
@@ -523,27 +608,25 @@ pub fn retrieve_synthesize_to_review(
         .Ok(h) => h,
         .Err(err) => {
             AgentLease.release(move lease, book)
-            record_ticket_failure_best_effort(move t_syn, syn_fail_ph)
-            fail err
+            fail record_ticket_failure(move t_syn, syn_fail_ph, err)
         },
     }
 
-    let lc_syn = try {
+    let (lc_syn, ptx) = try {
         let next_lc = transition_lifecycle(
             move lc_ret,
             .Synthesized,
             orvexa.domain.TransitionPayload { assessment: .Some(assessment) },
         )?
-        save_case_with_tx(scope, pcase, next_lc, .None, orvexa.effects.Clock.now_ns())?
+        save_case_pending(scope, pcase, next_lc, .None, orvexa.effects.Clock.now_ns())?
     } catch {
         err => {
             AgentLease.release(move lease, book)
-            record_ticket_failure_best_effort(move t_syn, syn_ph)
-            fail err
+            fail record_ticket_failure(move t_syn, syn_ph, err)
         },
     }
     let _ = try {
-        record_ticket_ok(move t_syn, .StateChanged { from: .Retrieving, to: .Synthesized }, syn_ph)?
+        record_ticket_ok_commit(move ptx, move t_syn, .StateChanged { from: .Retrieving, to: .Synthesized }, syn_ph)?
     } catch {
         err => {
             AgentLease.release(move lease, book)
@@ -553,18 +636,17 @@ pub fn retrieve_synthesize_to_review(
 
     // Enter Clinician Review Airlock (`Synthesized -> InReview`)
     let t_rev = orvexa.audit.begin_step(tid, cid, .InReview)
-    let lc_rev = try {
+    let (lc_rev, ptx) = try {
         let next_lc = transition_lifecycle(move lc_syn, .InReview)?
-        save_case_with_tx(scope, pcase, next_lc, .None, orvexa.effects.Clock.now_ns())?
+        save_case_pending(scope, pcase, next_lc, .None, orvexa.effects.Clock.now_ns())?
     } catch {
         err => {
             AgentLease.release(move lease, book)
-            record_ticket_failure_best_effort(move t_rev, syn_ph)
-            fail err
+            fail record_ticket_failure(move t_rev, syn_ph, err)
         },
     }
     AgentLease.release(move lease, book)
-    let _ = record_ticket_ok(move t_rev, .StateChanged { from: .Synthesized, to: .InReview }, syn_ph)?
+    let _ = record_ticket_ok_commit(move ptx, move t_rev, .StateChanged { from: .Synthesized, to: .InReview }, syn_ph)?
     orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "assessment_in_review")
 
     ReviewEnvelope {
@@ -647,21 +729,20 @@ pub fn apply_clinician_review(
             }
             let ph = hash_assessment_payload(cur_out)?
             let ticket = orvexa.audit.begin_step(tid, cid, .Signed)
-            let lc_signed = try {
+            let (lc_signed, ptx) = try {
                 let next_lc = transition_lifecycle(
                     move lc,
                     .Signed,
                     orvexa.domain.TransitionPayload { signature: .Some(sig) },
                 )?
-                save_case_with_tx(scope, pcase, next_lc, .None, now_ns)?
+                save_case_pending(scope, pcase, next_lc, .None, now_ns)?
             } catch {
                 err => {
-                    record_ticket_failure_best_effort(move ticket, ph, .Some(clinician_id))
-                    fail err
+                    fail record_ticket_failure(move ticket, ph, err, .Some(clinician_id))
                 },
             }
-            let _ = record_ticket_ok(
-                move ticket,
+            let _ = record_ticket_ok_commit(
+                move ptx, move ticket,
                 .ClinicianSigned { decision: .Accepted },
                 ph,
                 .Some(clinician_id),
@@ -690,7 +771,7 @@ pub fn apply_clinician_review(
             }
             let ph = hash_assessment_payload(edited_out)?
             let ticket = orvexa.audit.begin_step(tid, cid, .Signed)
-            let lc_signed = try {
+            let (lc_signed, ptx) = try {
                 let next_lc = transition_lifecycle(
                     move lc,
                     .Signed,
@@ -699,15 +780,14 @@ pub fn apply_clinician_review(
                         signature: .Some(sig),
                     },
                 )?
-                save_case_with_tx(scope, pcase, next_lc, .None, now_ns)?
+                save_case_pending(scope, pcase, next_lc, .None, now_ns)?
             } catch {
                 err => {
-                    record_ticket_failure_best_effort(move ticket, ph, .Some(clinician_id))
-                    fail err
+                    fail record_ticket_failure(move ticket, ph, err, .Some(clinician_id))
                 },
             }
-            let _ = record_ticket_ok(
-                move ticket,
+            let _ = record_ticket_ok_commit(
+                move ptx, move ticket,
                 .ClinicianSigned { decision: .EditedAndAccepted },
                 ph,
                 .Some(clinician_id),
@@ -724,21 +804,20 @@ pub fn apply_clinician_review(
             }
             let ph = hash_assessment_payload(cur_out)?
             let t_rej = orvexa.audit.begin_step(tid, cid, .Rejected)
-            let lc_rej = try {
+            let (lc_rej, ptx) = try {
                 let next_lc = transition_lifecycle(
                     move lc,
                     .Rejected,
                     orvexa.domain.TransitionPayload { signature: .Some(sig) },
                 )?
-                save_lifecycle_with_tx(scope, next_lc, now_ns)?
+                save_lifecycle_pending(scope, next_lc, now_ns)?
             } catch {
                 err => {
-                    record_ticket_failure_best_effort(move t_rej, ph, .Some(clinician_id))
-                    fail err
+                    fail record_ticket_failure(move t_rej, ph, err, .Some(clinician_id))
                 },
             }
-            let _ = record_ticket_ok(
-                move t_rej,
+            let _ = record_ticket_ok_commit(
+                move ptx, move t_rej,
                 .ClinicianSigned { decision: .Rejected },
                 ph,
                 .Some(clinician_id),
@@ -746,17 +825,16 @@ pub fn apply_clinician_review(
 
             let r_ph = hash_non_phi_tag("reroute_after_reject")?
             let t_reroute = orvexa.audit.begin_step(tid, cid, .Routed)
-            let lc_rerouted = try {
+            let (lc_rerouted, ptx) = try {
                 let next_lc = transition_lifecycle(move lc_rej, .Routed)?
-                save_lifecycle_with_tx(scope, next_lc, orvexa.effects.Clock.now_ns())?
+                save_lifecycle_pending(scope, next_lc, orvexa.effects.Clock.now_ns())?
             } catch {
                 err => {
-                    record_ticket_failure_best_effort(move t_reroute, r_ph, .Some(clinician_id))
-                    fail err
+                    fail record_ticket_failure(move t_reroute, r_ph, err, .Some(clinician_id))
                 },
             }
-            let _ = record_ticket_ok(
-                move t_reroute,
+            let _ = record_ticket_ok_commit(
+                move ptx, move t_reroute,
                 .StateChanged { from: .Rejected, to: .Routed },
                 r_ph,
                 .Some(clinician_id),
@@ -790,37 +868,32 @@ pub fn release_assessment(
     let ticket = orvexa.audit.begin_step(tid, cid, .Released)
 
     let .Some(out) = lc.assessment.clone() else {
-        record_ticket_failure_best_effort(move ticket, fallback_ph)
-        fail .MissingAssessment
+        fail record_ticket_failure(move ticket, fallback_ph, .MissingAssessment)
     }
     let .Some(sig) = lc.signature else {
-        record_ticket_failure_best_effort(move ticket, fallback_ph)
-        fail .DomainViolation { err: .MissingSignature }
+        fail record_ticket_failure(move ticket, fallback_ph, .DomainViolation { err: .MissingSignature })
     }
     if sig.decision is .Rejected {
-        record_ticket_failure_best_effort(move ticket, fallback_ph, .Some(sig.clinician_id))
-        fail .DomainViolation { err: .IllegalTransition { from: lc.state, to: .Released } }
+        fail record_ticket_failure(move ticket, fallback_ph, .DomainViolation { err: .IllegalTransition { from: lc.state, to: .Released } }, .Some(sig.clinician_id))
     }
 
     let ph = match (try hash_assessment_payload(out)) {
         .Ok(h) => h,
         .Err(err) => {
-            record_ticket_failure_best_effort(move ticket, fallback_ph, .Some(sig.clinician_id))
-            fail err
+            fail record_ticket_failure(move ticket, fallback_ph, err, .Some(sig.clinician_id))
         },
     }
     let now_ns = orvexa.effects.Clock.now_ns()
-    let lc_released = try {
+    let (lc_released, ptx) = try {
         let next_lc = transition_lifecycle(move lc, .Released)?
-        save_case_with_tx(scope, pcase, next_lc, .None, now_ns)?
+        save_case_pending(scope, pcase, next_lc, .None, now_ns)?
     } catch {
         err => {
-            record_ticket_failure_best_effort(move ticket, ph, .Some(sig.clinician_id))
-            fail err
+            fail record_ticket_failure(move ticket, ph, err, .Some(sig.clinician_id))
         },
     }
-    let _ = record_ticket_ok(
-        move ticket,
+    let _ = record_ticket_ok_commit(
+        move ptx, move ticket,
         .AssessmentReleased,
         ph,
         .Some(sig.clinician_id),
@@ -850,16 +923,15 @@ pub fn retry_failed_case(
     let cid = lc.case_id
     let ph = hash_non_phi_tag("retry_failed_case")?
     let ticket = orvexa.audit.begin_step(tid, cid, .Intake)
-    let lc_intake = try {
+    let (lc_intake, ptx) = try {
         let next_lc = transition_lifecycle(move lc, .Intake)?
-        save_lifecycle_with_tx(scope, next_lc, orvexa.effects.Clock.now_ns())?
+        save_lifecycle_pending(scope, next_lc, orvexa.effects.Clock.now_ns())?
     } catch {
         err => {
-            record_ticket_failure_best_effort(move ticket, ph)
-            fail err
+            fail record_ticket_failure(move ticket, ph, err)
         },
     }
-    let _ = record_ticket_ok(move ticket, .StateChanged { from: .Failed, to: .Intake }, ph)?
+    let _ = record_ticket_ok_commit(move ptx, move ticket, .StateChanged { from: .Failed, to: .Intake }, ph)?
     orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "case_retried_to_intake")
     lc_intake
 }

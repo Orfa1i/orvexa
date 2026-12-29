@@ -385,12 +385,19 @@ priv fn decode_stored_case_row(scope: TenantScope, r: sql.Record) -> StoredCase 
         clinical_notes: notes,
         suspected_icd10,
     }
+    let version: u64 = if r.vals.len() > 19u64 {
+        let .Some(v_i) = r.vals[19].as_i64() else { fail .DecodeFailed }
+        v_i.to_u64()
+    } else {
+        fail .DecodeFailed
+    }
     let lc = orvexa.domain.CaseLifecycle {
         case_id: cid,
         tenant_id: tid,
         state,
         assigned_agent,
         retry_count,
+        version,
     }
     StoredCase {
         patient_case: .Some(pcase),
@@ -420,13 +427,53 @@ priv fn decode_list_row(scope: TenantScope, r: sql.Record) -> orvexa.domain.Case
     }
     let .Some(retry_i) = r.vals[4].as_i64() else { fail .DecodeFailed }
     let .Some(retry_count) = orvexa.domain.RetryCount.check(retry_i.to_u8()) else { fail .DecodeFailed }
+    if r.vals.len() < 6u64 {
+        fail .DecodeFailed
+    }
+    let .Some(version_i) = r.vals[5].as_i64() else { fail .DecodeFailed }
     orvexa.domain.CaseLifecycle {
         case_id: cid,
         tenant_id: tid,
         state,
         assigned_agent,
         retry_count,
+        version: version_i.to_u64(),
     }
+}
+
+/// P-7 / P-2 write guard shared by every `Store` backend.
+///
+/// - `incoming.version` must equal the version of the record it replaces (`0` when absent),
+///   otherwise `StaleVersion`. This rejects late retries and concurrent writers.
+/// - A stored `Signed` / `Released` record may only be replaced by the `Signed -> Released`
+///   transition carrying identical assessment and signature, otherwise `ImmutableRecord`.
+///
+/// Returns `incoming` with `version` advanced by exactly 1.
+pub fn guard_lifecycle_write(
+    prev: Option<orvexa.domain.CaseLifecycle>,
+    incoming: orvexa.domain.CaseLifecycle,
+) -> orvexa.domain.CaseLifecycle fails { StoreError } {
+    let prev_version: u64 = match prev {
+        .Some(p) => p.version,
+        .None => 0u64,
+    }
+    if incoming.version != prev_version {
+        fail .StaleVersion
+    }
+    if prev is .Some(p) {
+        if orvexa.domain.AssessmentState.is_signed_or_released(p.state) {
+            let release_only: bool = p.state is .Signed
+                && incoming.state is .Released
+                && p.assessment == incoming.assessment
+                && p.signature == incoming.signature
+            if !release_only {
+                fail .ImmutableRecord
+            }
+        }
+    }
+    let next = incoming.clone()
+    next.version = prev_version + 1u64
+    next
 }
 
 priv struct PgTxTrack {
@@ -487,17 +534,29 @@ pub layer Store.Pg: Store needs { sql.Db } {
         idempotency_key: Option<str>,
         now_ns: orvexa.domain.EpochNs,
     ) -> orvexa.domain.CaseLifecycle fails { StoreError } {
+        // Assessment first: once the case row is Signed/Released, migration 002's trigger
+        // forbids touching it. A Released save never rewrites the (immutable) assessment.
+        if !(lc.state is .Released) {
+            if lc.assessment is .Some(out) {
+                let aq = scope.upsert_assessment(out, now_ns)?
+                let _ = run_scoped_exec(tx_id, scope, aq)?
+            }
+        }
         let q = scope.upsert_case(case_in, lc, idempotency_key, now_ns)?
-        let _ = run_scoped_exec(tx_id, scope, q)?
-        if lc.assessment is .Some(out) {
-            let aq = scope.upsert_assessment(out, now_ns)?
-            let _ = run_scoped_exec(tx_id, scope, aq)?
+        let changed = run_scoped_exec(tx_id, scope, q)?
+        if changed != 1i64 {
+            // Zero rows: version mismatch or immutable row (guarded in SQL + migration 002 trigger).
+            fail .StaleVersion
         }
         if lc.signature is .Some(sig) {
-            let sq = scope.insert_signature(lc.case_id, sig)?
-            let _ = run_scoped_exec(tx_id, scope, sq)?
+            if lc.state is .Signed {
+                let sq = scope.insert_signature(lc.case_id, sig)?
+                let _ = run_scoped_exec(tx_id, scope, sq)?
+            }
         }
-        lc.clone()
+        let next = lc.clone()
+        next.version = lc.version + 1u64
+        next
     }
 
     fn save_lifecycle_tx(
@@ -507,8 +566,13 @@ pub layer Store.Pg: Store needs { sql.Db } {
         now_ns: orvexa.domain.EpochNs,
     ) -> orvexa.domain.CaseLifecycle fails { StoreError } {
         let q = scope.update_lifecycle(lc, now_ns)?
-        let _ = run_scoped_exec(tx_id, scope, q)?
-        lc.clone()
+        let changed = run_scoped_exec(tx_id, scope, q)?
+        if changed != 1i64 {
+            fail .StaleVersion
+        }
+        let next = lc.clone()
+        next.version = lc.version + 1u64
+        next
     }
 
     fn load_case_tx(
@@ -574,6 +638,8 @@ priv struct TxOverlay {
     priv tenant_id: orvexa.domain.TenantId,
     priv staged_cases: Map<(u64, u64), StoredCase>,
     priv staged_idem: Map<(u64, str), u64>,
+    /// Committed version each staged case was based on; re-checked at commit (P-7).
+    priv base_versions: Map<(u64, u64), u64>,
     priv scoped_execs: u64 = 0u64,
 }
 
@@ -615,6 +681,7 @@ pub layer Store.Memory: Store, StoreMemoryCtrl {
                 tenant_id: scope.tenant_id(),
                 staged_cases: Map.new(),
                 staged_idem: Map.new(),
+                base_versions: Map.new(),
             })
             id
         }
@@ -637,6 +704,19 @@ pub layer Store.Memory: Store, StoreMemoryCtrl {
                         if existing_cid != staged_cid {
                             fail .Conflict
                         }
+                    }
+                }
+            }
+            // P-7: every staged case must still sit on the committed version it was based on.
+            let bkeys = overlay.base_versions.keys_view()
+            for bk in bkeys {
+                if overlay.base_versions.get_view(bk) is .Some(base) {
+                    let committed_v: u64 = match st.cases.get_view(bk) {
+                        .Some(s) => s.lifecycle.version,
+                        .None => 0u64,
+                    }
+                    if committed_v != base {
+                        fail .StaleVersion
                     }
                 }
             }
@@ -691,6 +771,18 @@ pub layer Store.Memory: Store, StoreMemoryCtrl {
                     .None => now_ns,
                 },
             }
+            let prev_lc: Option<orvexa.domain.CaseLifecycle> = match ov_view.staged_cases.get_view(key) {
+                .Some(s) => .Some(s.lifecycle.clone()),
+                .None => match st.cases.get_view(key) {
+                    .Some(s) => .Some(s.lifecycle.clone()),
+                    .None => .None,
+                },
+            }
+            let base_v: u64 = match st.cases.get_view(key) {
+                .Some(s) => s.lifecycle.version,
+                .None => 0u64,
+            }
+            let next_lc = guard_lifecycle_write(prev_lc, lc)?
             let .Some(ov) = st.active_txs.remove(tx_id) else {
                 fail .InvalidTransaction
             }
@@ -711,14 +803,17 @@ pub layer Store.Memory: Store, StoreMemoryCtrl {
             }
             let stored = StoredCase {
                 patient_case: .Some(case_in.clone()),
-                lifecycle: lc.clone(),
+                lifecycle: next_lc.clone(),
                 idempotency_key: idempotency_key.clone(),
                 created_at_ns: created,
                 updated_at_ns: now_ns,
             }
             ov.staged_cases.insert(key, stored)
+            if ov.base_versions.get_view(key) is .None {
+                ov.base_versions.insert(key, base_v)
+            }
             st.active_txs.insert(tx_id, move ov)
-            lc.clone()
+            next_lc
         }
     }
 
@@ -746,25 +841,43 @@ pub layer Store.Memory: Store, StoreMemoryCtrl {
                 .Some(s) => .Some(s.to_owned()),
                 .None => st.cases.get_cloned(key),
             }
+            let prev_lc: Option<orvexa.domain.CaseLifecycle> = match prev_opt {
+                .Some(p) => .Some(p.lifecycle.clone()),
+                .None => .None,
+            }
+            let base_v: u64 = match st.cases.get_view(key) {
+                .Some(s) => s.lifecycle.version,
+                .None => 0u64,
+            }
+            let next_lc = match (try guard_lifecycle_write(prev_lc, lc)) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    st.active_txs.insert(tx_id, move ov)
+                    fail e
+                },
+            }
             let updated: StoredCase = match move prev_opt {
                 .Some(prev) => StoredCase {
                     patient_case: prev.patient_case,
-                    lifecycle: lc.clone(),
+                    lifecycle: next_lc.clone(),
                     idempotency_key: prev.idempotency_key,
                     created_at_ns: prev.created_at_ns,
                     updated_at_ns: now_ns,
                 },
                 .None => StoredCase {
                     patient_case: .None,
-                    lifecycle: lc.clone(),
+                    lifecycle: next_lc.clone(),
                     idempotency_key: .None,
                     created_at_ns: now_ns,
                     updated_at_ns: now_ns,
                 },
             }
             ov.staged_cases.insert(key, updated)
+            if ov.base_versions.get_view(key) is .None {
+                ov.base_versions.insert(key, base_v)
+            }
             st.active_txs.insert(tx_id, move ov)
-            lc.clone()
+            next_lc
         }
     }
 

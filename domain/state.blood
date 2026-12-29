@@ -100,6 +100,10 @@ pub struct CaseLifecycle {
     pub retry_count: RetryCount = RetryCount(0),
     pub assessment: Option<AssessmentOutput> = .None,
     pub signature: Option<SignatureRecord> = .None,
+    /// Optimistic-concurrency version of the persisted record. `0` means "never persisted".
+    /// `transition` carries it unchanged; only `orvexa.store` advances it, by exactly 1 per
+    /// committed write, and only when the caller's version equals the stored one (P-7).
+    pub version: u64 = 0u64,
 }
 
 /// Creates a new `CaseLifecycle` in `AssessmentState.Intake`.
@@ -228,5 +232,6 @@ pub fn CaseLifecycle.transition(
         retry_count: next_retries,
         assessment: next_assessment,
         signature: next_sig,
+        version: lc.version,
     }
 }
