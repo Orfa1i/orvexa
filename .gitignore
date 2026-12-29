@@ -1,0 +1,12 @@
+.blood/
+.blood/store-main/
+*.exe
+*.wasm
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+dist/
+/orvexa
