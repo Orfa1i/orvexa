@@ -1,0 +1,281 @@
+namespace orvexa.domain
+
+test "refined types exact boundaries min, max, min-1, max+1" {
+    // RetryCount: 0..=5
+    assert RetryCount.check(0u8).is_some()
+    assert RetryCount.check(5u8).is_some()
+    assert RetryCount.check(6u8).is_none()
+
+    // SourceMask: 0..=15
+    assert SourceMask.check(0u8).is_some()
+    assert SourceMask.check(15u8).is_some()
+    assert SourceMask.check(16u8).is_none()
+
+    // NonZeroId: 1..=u64.MAX
+    assert NonZeroId.check(0u64).is_none()
+    assert NonZeroId.check(1u64).is_some()
+    assert NonZeroId.check(std.u64.MAX).is_some()
+
+    // AgeMonths: 0..=1500
+    assert AgeMonths.check(0u16).is_some()
+    assert AgeMonths.check(1500u16).is_some()
+    assert AgeMonths.check(1501u16).is_none()
+
+    // HeartRateBpm: 20..=300
+    assert HeartRateBpm.check(19u16).is_none()
+    assert HeartRateBpm.check(20u16).is_some()
+    assert HeartRateBpm.check(300u16).is_some()
+    assert HeartRateBpm.check(301u16).is_none()
+
+    // SystolicMmHg: 40..=320
+    assert SystolicMmHg.check(39u16).is_none()
+    assert SystolicMmHg.check(40u16).is_some()
+    assert SystolicMmHg.check(320u16).is_some()
+    assert SystolicMmHg.check(321u16).is_none()
+
+    // DiastolicMmHg: 20..=220
+    assert DiastolicMmHg.check(19u16).is_none()
+    assert DiastolicMmHg.check(20u16).is_some()
+    assert DiastolicMmHg.check(220u16).is_some()
+    assert DiastolicMmHg.check(221u16).is_none()
+
+    // SpO2Pct: 40..=100
+    assert SpO2Pct.check(39u8).is_none()
+    assert SpO2Pct.check(40u8).is_some()
+    assert SpO2Pct.check(100u8).is_some()
+    assert SpO2Pct.check(101u8).is_none()
+
+    // RespRateBpm: 4..=80
+    assert RespRateBpm.check(3u8).is_none()
+    assert RespRateBpm.check(4u8).is_some()
+    assert RespRateBpm.check(80u8).is_some()
+    assert RespRateBpm.check(81u8).is_none()
+
+    // TempTenthsC: 250..=450
+    assert TempTenthsC.check(249u16).is_none()
+    assert TempTenthsC.check(250u16).is_some()
+    assert TempTenthsC.check(450u16).is_some()
+    assert TempTenthsC.check(451u16).is_none()
+
+    // DosageMg: 1..=100_000
+    assert DosageMg.check(0u32).is_none()
+    assert DosageMg.check(1u32).is_some()
+    assert DosageMg.check(100_000u32).is_some()
+    assert DosageMg.check(100_001u32).is_none()
+
+    // PageSize: 1..=200
+    assert PageSize.check(0u16).is_none()
+    assert PageSize.check(1u16).is_some()
+    assert PageSize.check(200u16).is_some()
+    assert PageSize.check(201u16).is_none()
+
+    // EpochNs: 1..=u64.MAX
+    assert EpochNs.check(0u64).is_none()
+    assert EpochNs.check(1u64).is_some()
+    assert EpochNs.check(std.u64.MAX).is_some()
+}
+
+test "property tests for all integer refined types" {
+    verify.property(seed: 101u64, trials: 250u64) { mut t =>
+        let r_raw: u8 = t.uint_span(0u64, 255u64).to_u8()
+        let ok_retry = RetryCount.check(r_raw).is_some() == (r_raw <= 5u8)
+        let ok_mask = SourceMask.check(r_raw).is_some() == (r_raw <= 15u8)
+        let ok_spo2 = SpO2Pct.check(r_raw).is_some() == (r_raw >= 40u8 && r_raw <= 100u8)
+        let ok_resp = RespRateBpm.check(r_raw).is_some() == (r_raw >= 4u8 && r_raw <= 80u8)
+
+        let id_raw: u64 = t.uint_span(0u64, 100u64)
+        let ok_nz = NonZeroId.check(id_raw).is_some() == (id_raw >= 1u64)
+        let ok_epoch = EpochNs.check(id_raw).is_some() == (id_raw >= 1u64)
+
+        let u16_raw: u16 = t.uint_span(0u64, 2000u64).to_u16()
+        let ok_age = AgeMonths.check(u16_raw).is_some() == (u16_raw <= 1500u16)
+        let ok_hr = HeartRateBpm.check(u16_raw).is_some() == (u16_raw >= 20u16 && u16_raw <= 300u16)
+        let ok_sys = SystolicMmHg.check(u16_raw).is_some() == (u16_raw >= 40u16 && u16_raw <= 320u16)
+        let ok_dia = DiastolicMmHg.check(u16_raw).is_some() == (u16_raw >= 20u16 && u16_raw <= 220u16)
+        let ok_temp = TempTenthsC.check(u16_raw).is_some() == (u16_raw >= 250u16 && u16_raw <= 450u16)
+        let ok_page = PageSize.check(u16_raw).is_some() == (u16_raw >= 1u16 && u16_raw <= 200u16)
+
+        let dose_raw: u32 = t.uint_span(0u64, 150_000u64).to_u32()
+        let ok_dose = DosageMg.check(dose_raw).is_some() == (dose_raw >= 1u32 && dose_raw <= 100_000u32)
+
+        ok_retry && ok_mask && ok_spo2 && ok_resp && ok_nz && ok_epoch && ok_age && ok_hr && ok_sys && ok_dia && ok_temp && ok_page && ok_dose
+    }
+}
+
+test "nominal medical code validation (ICD-10 and SNOMED)" {
+    assert Icd10Code.check("I10").is_some()
+    assert Icd10Code.check("I21.0").is_some()
+    assert Icd10Code.check("R07.9").is_some()
+    assert Icd10Code.check("Z99.89").is_some()
+    assert Icd10Code.check("A00.1234").is_some()
+    assert Icd10Code.check("I1").is_none()
+    assert Icd10Code.check("i10").is_none()
+    assert Icd10Code.check("IA0").is_none()
+    assert Icd10Code.check("I21.").is_none()
+    assert Icd10Code.check("I210").is_none()
+    assert Icd10Code.check("A00.12345").is_none()
+
+    assert SnomedCode.check("123456").is_some()
+    assert SnomedCode.check("22298006").is_some()
+    assert SnomedCode.check("123456789012345678").is_some()
+    assert SnomedCode.check("12345").is_none()
+    assert SnomedCode.check("012345").is_none()
+    assert SnomedCode.check("12345a").is_none()
+    assert SnomedCode.check("1234567890123456789").is_none()
+}
+
+test "specialist agent labels match exact canonical names" {
+    assert AgentLabel.display(Specialty.agent_label(.InternalMedicine)) == "Internal Medicine agent"
+    assert AgentLabel.display(Specialty.agent_label(.Cardiology)) == "Cardiology agent"
+    assert AgentLabel.display(Specialty.agent_label(.Neurology)) == "Neurology agent"
+    assert AgentLabel.display(Specialty.agent_label(.Paediatrics)) == "Paediatrics agent"
+    assert AgentLabel.display(Specialty.agent_label(.EmergencyMedicine)) == "Emergency Medicine agent"
+}
+
+test "PhiText redaction never leaks PHI into Show output" {
+    let secret = "Patient Jane Doe DOB 1980-05-01 acute chest pain"
+    let .Some(phi) = PhiText.from_redacted(std.Redacted.new(secret.clone())) else {
+        std.test.fail_msg("expected valid PhiText")
+        return
+    }
+    let redacted = phi.to_redacted()
+    let shown: str = "$redacted"
+    assert !shown.contains("Jane")
+    assert !shown.contains("1980")
+    assert !shown.contains("chest")
+    assert PhiText.from_redacted(std.Redacted.new("")).is_none()
+}
+
+test "confidence degradation respects source mask" {
+    assert ConfidenceBand.degrade_for_sources(.High, SOURCE_MASK_ALL) == .High
+    assert ConfidenceBand.degrade_for_sources(.High, SourceMask(11)) == .Moderate
+    assert ConfidenceBand.degrade_for_sources(.High, SourceMask(8)) == .Low
+    assert ConfidenceBand.degrade_for_sources(.High, SourceMask(7)) == .Insufficient
+    assert ConfidenceBand.degrade_for_sources(.Low, SourceMask(0)) == .Insufficient
+}
+
+priv fn make_stub_assessment(tid: TenantId, cid: CaseId) -> AssessmentOutput {
+    let .Some(cit_id) = ExternalRefId.check("PMID:38910214") else {
+        return AssessmentOutput {
+            case_id: cid,
+            tenant_id: tid,
+            specialty: .Cardiology,
+            agent_label: .CardiologyAgent,
+            confidence: .Moderate,
+            source_mask: SOURCE_MASK_ALL,
+            citations: [],
+            summary: PhiText.from_redacted(std.Redacted.new("stub")).unwrap_or(PhiText { raw: "stub" }),
+            for_clinician_review: true,
+        }
+    }
+    let .Some(summary) = PhiText.from_redacted(std.Redacted.new("For clinician review: evaluate ACS workup")) else {
+        return AssessmentOutput {
+            case_id: cid,
+            tenant_id: tid,
+            specialty: .Cardiology,
+            agent_label: .CardiologyAgent,
+            confidence: .Moderate,
+            source_mask: SOURCE_MASK_ALL,
+            citations: [],
+            summary: PhiText { raw: "stub" },
+            for_clinician_review: true,
+        }
+    }
+    AssessmentOutput {
+        case_id: cid,
+        tenant_id: tid,
+        specialty: .Cardiology,
+        agent_label: .CardiologyAgent,
+        confidence: .High,
+        source_mask: SOURCE_MASK_ALL,
+        citations: [Citation { source: .PubMed, external_id: cit_id }],
+        summary,
+        for_clinician_review: true,
+    }
+}
+
+test "AssessmentState airlock forbids Released without clinician signature and preserves immutability" {
+    let tid = TenantId.new(NonZeroId(1))
+    let cid = CaseId.new(NonZeroId(42))
+    let sig = SignatureRecord {
+        signature_id: SignatureId.new(NonZeroId(99)),
+        clinician_id: ClinicianId.new(NonZeroId(7)),
+        signed_at_ns: EpochNs(1_700_000_000_000_000_000),
+        decision: .Accepted,
+    }
+
+    let lc = CaseLifecycle.new(cid, tid)
+    let lc1 = lc.transition(.Routed)?
+    let lc2 = lc1.transition(.Assigned, agent: .Some(.CardiologyAgent))?
+    let lc3 = lc2.transition(.Retrieving)?
+    let out = make_stub_assessment(tid, cid)
+    let lc4 = lc3.transition(.Synthesized, assessment: .Some(move out))?
+    let lc5 = lc4.transition(.InReview)?
+
+    // Cannot jump from InReview straight to Released
+    let bad_release = try {
+        let _ = lc5.clone().transition(.Released)?
+        false
+    } catch {
+        DomainError.IllegalTransition { .. } => true,
+        _ => false,
+    }
+    assert bad_release
+
+    // Cannot sign without SignatureRecord
+    let bad_sign = try {
+        let _ = lc5.clone().transition(.Signed)?
+        false
+    } catch {
+        DomainError.MissingSignature => true,
+        _ => false,
+    }
+    assert bad_sign
+
+    // Sign and release cleanly
+    let lc6 = lc5.transition(.Signed, signature: .Some(sig))?
+    let lc7 = lc6.transition(.Released)?
+    assert lc7.state == .Released
+
+    // Released is terminal and immutable
+    let bad_post_release = try {
+        let _ = lc7.transition(.InReview)?
+        false
+    } catch {
+        DomainError.ImmutableAfterSign => true,
+        _ => false,
+    }
+    assert bad_post_release
+}
+
+test "single-agent assignment and retry budget invariants" {
+    let tid = TenantId.new(NonZeroId(1))
+    let cid = CaseId.new(NonZeroId(77))
+    let lc = CaseLifecycle.new(cid, tid).transition(.Routed)?.transition(.Assigned, agent: .Some(.NeurologyAgent))?
+
+    // Already assigned to NeurologyAgent -> cannot assign CardiologyAgent
+    let double_assign = try {
+        let _ = lc.clone().transition(.Retrieving, agent: .Some(.CardiologyAgent))?
+        false
+    } catch {
+        DomainError.AlreadyAssigned => true,
+        _ => false,
+    }
+    assert double_assign
+
+    // Exhaust 5 retries via Failed -> Intake
+    let cur = lc
+    for _i in 0u64..5u64 {
+        let failed = cur.transition(.Failed)?
+        cur = failed.transition(.Intake)?
+    }
+    let failed6 = cur.transition(.Failed)?
+    let exhausted = try {
+        let _ = failed6.transition(.Intake)?
+        false
+    } catch {
+        DomainError.RetryBudgetExhausted => true,
+        _ => false,
+    }
+    assert exhausted
+}

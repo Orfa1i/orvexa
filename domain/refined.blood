@@ -1,0 +1,80 @@
+namespace orvexa.domain
+
+/// Maximum pipeline retry attempts per case (0..=5).
+pub type RetryCount = u8 where self <= 5
+
+/// Bitmask of external knowledge sources queried (bits 0..3 => 0..=15).
+pub type SourceMask = u8 where self <= 15
+
+/// Positive non-zero opaque identifier (1..=u64.MAX).
+pub type NonZeroId = u64 where self >= 1
+
+/// Patient age in completed months (0..=1500, i.e., up to 125 years).
+pub type AgeMonths = u16 where self <= 1500
+
+/// Heart rate in beats per minute (20..=300).
+pub type HeartRateBpm = u16 where self >= 20 && self <= 300
+
+/// Systolic blood pressure in mmHg (40..=320).
+pub type SystolicMmHg = u16 where self >= 40 && self <= 320
+
+/// Diastolic blood pressure in mmHg (20..=220).
+pub type DiastolicMmHg = u16 where self >= 20 && self <= 220
+
+/// Peripheral oxygen saturation percentage (40..=100).
+pub type SpO2Pct = u8 where self >= 40 && self <= 100
+
+/// Respiratory rate in breaths per minute (4..=80).
+pub type RespRateBpm = u8 where self >= 4 && self <= 80
+
+/// Body temperature in tenths of a degree Celsius (250..=450 => 25.0C..=45.0C).
+pub type TempTenthsC = u16 where self >= 250 && self <= 450
+
+/// Medication dosage in milligrams (1..=100_000 mg).
+pub type DosageMg = u32 where self >= 1 && self <= 100_000
+
+/// Pagination page size (1..=200).
+pub type PageSize = u16 where self >= 1 && self <= 200
+
+/// Monotonic/wall timestamp in nanoseconds (>= 1 for recorded events).
+pub type EpochNs = u64 where self >= 1
+
+/// Source bit constants for `SourceMask`.
+pub const SOURCE_BIT_PUBMED: SourceMask = SourceMask(1)
+pub const SOURCE_BIT_OPENFDA: SourceMask = SourceMask(2)
+pub const SOURCE_BIT_RXNORM: SourceMask = SourceMask(4)
+pub const SOURCE_BIT_MODEL: SourceMask = SourceMask(8)
+pub const SOURCE_MASK_ALL: SourceMask = SourceMask(15)
+pub const SOURCE_MASK_NONE: SourceMask = SourceMask(0)
+
+/// Increments `r` if below the maximum retry count (5).
+pub fn RetryCount.next(r: RetryCount) -> Option<RetryCount> {
+    let raw: u64 = r.to_u64()
+    if raw >= 5u64 {
+        return .None
+    }
+    RetryCount.check((raw + 1u64).to_u8())
+}
+
+/// Checks whether `bit` is set in `mask`.
+pub fn SourceMask.has_bit(mask: SourceMask, bit: SourceMask) -> bool {
+    let m: u64 = mask.to_u64()
+    let b: u64 = bit.to_u64()
+    (m & b) != 0u64
+}
+
+/// Sets `bit` in `mask`, returning the updated `SourceMask`.
+pub fn SourceMask.with_bit(mask: SourceMask, bit: SourceMask) -> SourceMask {
+    let combined: u64 = mask.to_u64() | bit.to_u64()
+    SourceMask.check(combined.to_u8()) ?? SOURCE_MASK_NONE
+}
+
+/// Counts how many of the 4 knowledge-source bits are active in `mask`.
+pub fn SourceMask.count(mask: SourceMask) -> RetryCount {
+    let c: u64 = 0u64
+    if SourceMask.has_bit(mask, SOURCE_BIT_PUBMED) { c += 1u64 }
+    if SourceMask.has_bit(mask, SOURCE_BIT_OPENFDA) { c += 1u64 }
+    if SourceMask.has_bit(mask, SOURCE_BIT_RXNORM) { c += 1u64 }
+    if SourceMask.has_bit(mask, SOURCE_BIT_MODEL) { c += 1u64 }
+    RetryCount.check(c.to_u8()) ?? RetryCount(0)
+}

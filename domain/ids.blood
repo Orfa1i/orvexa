@@ -1,0 +1,240 @@
+namespace orvexa.domain
+
+/// Opaque multi-tenant identifier.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct TenantId {
+    priv id: NonZeroId,
+}
+
+pub fn TenantId.new(id: NonZeroId) -> TenantId {
+    TenantId { id }
+}
+
+pub fn TenantId.id(t: TenantId) -> NonZeroId {
+    t.id
+}
+
+/// Opaque clinician identifier.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ClinicianId {
+    priv id: NonZeroId,
+}
+
+pub fn ClinicianId.new(id: NonZeroId) -> ClinicianId {
+    ClinicianId { id }
+}
+
+pub fn ClinicianId.id(c: ClinicianId) -> NonZeroId {
+    c.id
+}
+
+/// Opaque clinical case identifier.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct CaseId {
+    priv id: NonZeroId,
+}
+
+pub fn CaseId.new(id: NonZeroId) -> CaseId {
+    CaseId { id }
+}
+
+pub fn CaseId.id(c: CaseId) -> NonZeroId {
+    c.id
+}
+
+/// Opaque patient surrogate identifier (never contains name/MRN/SSN).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct PatientOpaqueId {
+    priv id: NonZeroId,
+}
+
+pub fn PatientOpaqueId.new(id: NonZeroId) -> PatientOpaqueId {
+    PatientOpaqueId { id }
+}
+
+pub fn PatientOpaqueId.id(p: PatientOpaqueId) -> NonZeroId {
+    p.id
+}
+
+/// Opaque clinician signature identifier.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct SignatureId {
+    priv id: NonZeroId,
+}
+
+pub fn SignatureId.new(id: NonZeroId) -> SignatureId {
+    SignatureId { id }
+}
+
+pub fn SignatureId.id(s: SignatureId) -> NonZeroId {
+    s.id
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_digit(b) || is_ascii_upper(b) || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_hex_lower(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'f')
+}
+
+/// Validated ICD-10-CM/WHO diagnostic code (e.g. `I21`, `I21.0`, `R07.9`).
+@derive(Eq, Hash, Show, std.Json)
+pub struct Icd10Code {
+    priv raw: str,
+}
+
+/// Validates ICD-10 code shape: 3..=8 bytes, `[A-Z][0-9][0-9]` with optional `.[0-9A-Za-z]{1,4}`.
+pub fn Icd10Code.check(raw: str) -> Option<Icd10Code> {
+    let n: u64 = raw.len()
+    if n < 3u64 || n > 8u64 {
+        return .None
+    }
+    if !is_ascii_upper(raw.byte(0u64)) {
+        return .None
+    }
+    if !is_ascii_digit(raw.byte(1u64)) || !is_ascii_digit(raw.byte(2u64)) {
+        return .None
+    }
+    if n == 3u64 {
+        return .Some(Icd10Code { raw: raw.clone() })
+    }
+    if raw.byte(3u64) != '.' || n < 5u64 {
+        return .None
+    }
+    for i in 4u64..n {
+        if !is_ascii_alnum(raw.byte(i)) {
+            return .None
+        }
+    }
+    .Some(Icd10Code { raw: raw.clone() })
+}
+
+pub fn Icd10Code.as_str(c: Icd10Code) -> view str from { c } {
+    c.raw
+}
+
+/// Validated SNOMED CT concept identifier (6..=18 ASCII digits, non-zero leading digit).
+@derive(Eq, Hash, Show, std.Json)
+pub struct SnomedCode {
+    priv raw: str,
+}
+
+/// Validates SNOMED CT identifier shape: 6..=18 ASCII digits, starting with `1..=9`.
+pub fn SnomedCode.check(raw: str) -> Option<SnomedCode> {
+    let n: u64 = raw.len()
+    if n < 6u64 || n > 18u64 {
+        return .None
+    }
+    let first: u8 = raw.byte(0u64)
+    if first < '1' || first > '9' {
+        return .None
+    }
+    for i in 1u64..n {
+        if !is_ascii_digit(raw.byte(i)) {
+            return .None
+        }
+    }
+    .Some(SnomedCode { raw: raw.clone() })
+}
+
+pub fn SnomedCode.as_str(c: SnomedCode) -> view str from { c } {
+    c.raw
+}
+
+/// Non-PHI external citation/reference identifier (e.g. `PMID:38910214`, `FDA:NDC-0001`).
+@derive(Eq, Hash, Show, std.Json)
+pub struct ExternalRefId {
+    priv raw: str,
+}
+
+pub fn ExternalRefId.check(raw: str) -> Option<ExternalRefId> {
+    let n: u64 = raw.len()
+    if n < 3u64 || n > 64u64 {
+        return .None
+    }
+    for i in 0u64..n {
+        let b: u8 = raw.byte(i)
+        let ok = is_ascii_alnum(b) || b == ':' || b == '-' || b == '_' || b == '.'
+        if !ok {
+            return .None
+        }
+    }
+    .Some(ExternalRefId { raw: raw.clone() })
+}
+
+pub fn ExternalRefId.as_str(r: ExternalRefId) -> view str from { r } {
+    r.raw
+}
+
+/// Fixed-length 64-char lowercase hex digest for tamper-evident audit chaining.
+@derive(Eq, Hash, Show, std.Json)
+pub struct HashDigest {
+    priv hex: str,
+}
+
+pub fn HashDigest.check(hex: str) -> Option<HashDigest> {
+    if hex.len() != 64u64 {
+        return .None
+    }
+    for i in 0u64..64u64 {
+        if !is_ascii_hex_lower(hex.byte(i)) {
+            return .None
+        }
+    }
+    .Some(HashDigest { hex: hex.clone() })
+}
+
+pub fn HashDigest.genesis() -> HashDigest {
+    HashDigest { hex: "0000000000000000000000000000000000000000000000000000000000000000" }
+}
+
+pub fn HashDigest.as_str(d: HashDigest) -> view str from { d } {
+    d.hex
+}
+
+/// Protected Health Information text container.
+///
+/// SAFETY INVARIANT: `PhiText` intentionally does NOT derive or implement `std.Show`,
+/// making `"$phi"` string interpolation into logs, traces, or error strings a compile error.
+@derive(Eq)
+pub struct PhiText {
+    priv raw: str,
+}
+
+/// Wraps a redacted input into `PhiText` if non-empty and bounded (`<= 16_384` bytes).
+pub fn PhiText.from_redacted(move r: std.Redacted<str>) -> Option<PhiText> {
+    let s: view str = std.Redacted.expose(r)
+    let n: u64 = s.len()
+    if n == 0u64 || n > 16_384u64 {
+        return .None
+    }
+    .Some(PhiText { raw: s.to_owned() })
+}
+
+/// Converts `PhiText` to `std.Redacted<str>` for safe pass-through (displays `<redacted>`).
+pub fn PhiText.to_redacted(p: PhiText) -> std.Redacted<str> {
+    std.Redacted.new(p.raw.clone())
+}
+
+/// Borrows the inner PHI text strictly at clinical rendering or encrypted-at-rest boundaries.
+pub fn PhiText.expose_view(p: PhiText) -> view str from { p } {
+    p.raw
+}
+
+/// Returns byte length of PHI text without exposing contents.
+pub fn PhiText.byte_len(p: PhiText) -> PageSize {
+    let n: u64 = p.raw.len()
+    if n <= 200u64 {
+        return PageSize.check(n.to_u16()) ?? PageSize(1)
+    }
+    PageSize(200)
+}

@@ -1,0 +1,196 @@
+namespace orvexa.domain
+
+/// Five clinical specialties supported by Orvexa's specialist agents.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Specialty {
+    InternalMedicine,
+    Cardiology,
+    Neurology,
+    Paediatrics,
+    EmergencyMedicine,
+}
+
+/// Official agent labels (never human-style doctor names).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AgentLabel {
+    InternalMedicineAgent,
+    CardiologyAgent,
+    NeurologyAgent,
+    PaediatricsAgent,
+    EmergencyMedicineAgent,
+}
+
+/// Maps each `Specialty` to its canonical `AgentLabel`.
+pub fn Specialty.agent_label(s: Specialty) -> AgentLabel {
+    match s {
+        .InternalMedicine => .InternalMedicineAgent,
+        .Cardiology => .CardiologyAgent,
+        .Neurology => .NeurologyAgent,
+        .Paediatrics => .PaediatricsAgent,
+        .EmergencyMedicine => .EmergencyMedicineAgent,
+    }
+}
+
+/// Returns the canonical display name for `AgentLabel`.
+pub fn AgentLabel.display(a: AgentLabel) -> view str {
+    match a {
+        .InternalMedicineAgent => "Internal Medicine agent",
+        .CardiologyAgent => "Cardiology agent",
+        .NeurologyAgent => "Neurology agent",
+        .PaediatricsAgent => "Paediatrics agent",
+        .EmergencyMedicineAgent => "Emergency Medicine agent",
+    }
+}
+
+/// External medical knowledge and inference endpoints behind `HttpCall`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum KnowledgeSource {
+    PubMed,
+    OpenFda,
+    RxNorm,
+    ModelEndpoint,
+}
+
+pub fn KnowledgeSource.bit(src: KnowledgeSource) -> SourceMask {
+    match src {
+        .PubMed => SOURCE_BIT_PUBMED,
+        .OpenFda => SOURCE_BIT_OPENFDA,
+        .RxNorm => SOURCE_BIT_RXNORM,
+        .ModelEndpoint => SOURCE_BIT_MODEL,
+    }
+}
+
+/// Decision-support confidence band (never presented as certainty).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ConfidenceBand {
+    High,
+    Moderate,
+    Low,
+    Insufficient,
+}
+
+/// Degrades confidence when knowledge sources partially fail; never upgrades above `base`.
+pub fn ConfidenceBand.degrade_for_sources(base: ConfidenceBand, mask: SourceMask) -> ConfidenceBand {
+    if !SourceMask.has_bit(mask, SOURCE_BIT_MODEL) {
+        return .Insufficient
+    }
+    let active: u64 = SourceMask.count(mask).to_u64()
+    if active == 4u64 {
+        return base
+    }
+    if active >= 2u64 {
+        return match base {
+            .High => .Moderate,
+            .Moderate => .Low,
+            .Low => .Low,
+            .Insufficient => .Insufficient,
+        }
+    }
+    match base {
+        .High => .Low,
+        .Moderate => .Low,
+        .Low => .Insufficient,
+        .Insufficient => .Insufficient,
+    }
+}
+
+/// Structured physiological vital signs with refined clinical bounds.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Vitals {
+    pub heart_rate: HeartRateBpm,
+    pub systolic_bp: SystolicMmHg,
+    pub diastolic_bp: DiastolicMmHg,
+    pub spo2: SpO2Pct,
+    pub resp_rate: RespRateBpm,
+    pub temp_tenths_c: TempTenthsC,
+}
+
+/// Verifies systolic pressure strictly exceeds diastolic pressure.
+pub fn Vitals.is_hemodynamically_consistent(v: Vitals) -> bool {
+    v.systolic_bp.to_u64() > v.diastolic_bp.to_u64()
+}
+
+/// Medication item referenced by SNOMED code and refined milligram dosage.
+@derive(Eq, Show, std.Json)
+pub struct MedicationDose {
+    pub rx_code: SnomedCode,
+    pub dosage_mg: DosageMg,
+}
+
+/// Source-backed citation attached to an assessment.
+@derive(Eq, Show, std.Json)
+pub struct Citation {
+    pub source: KnowledgeSource,
+    pub external_id: ExternalRefId,
+    pub icd10: Option<Icd10Code> = .None,
+    pub snomed: Option<SnomedCode> = .None,
+}
+
+/// Clinician decision recorded during review.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ReviewDecision {
+    Accepted,
+    EditedAndAccepted,
+    Rejected,
+}
+
+/// Immutable clinician sign-off record required before any assessment can be `Released`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SignatureRecord {
+    pub signature_id: SignatureId,
+    pub clinician_id: ClinicianId,
+    pub signed_at_ns: EpochNs,
+    pub decision: ReviewDecision,
+}
+
+/// Clinical case submitted at intake. Contains PHI (`PhiText`), so NO `std.Show`.
+@derive(Eq)
+pub struct PatientCase {
+    pub case_id: CaseId,
+    pub tenant_id: TenantId,
+    pub patient_id: PatientOpaqueId,
+    pub age_months: AgeMonths,
+    pub vitals: Vitals,
+    pub chief_complaint: PhiText,
+    pub clinical_notes: PhiText,
+    pub suspected_icd10: Option<Icd10Code> = .None,
+    pub current_meds: Vec<MedicationDose> = [],
+}
+
+/// Structured decision-support assessment. Contains PHI (`PhiText`), so NO `std.Show`.
+@derive(Eq)
+pub struct AssessmentOutput {
+    pub case_id: CaseId,
+    pub tenant_id: TenantId,
+    pub specialty: Specialty,
+    pub agent_label: AgentLabel,
+    pub confidence: ConfidenceBand,
+    pub source_mask: SourceMask,
+    pub citations: Vec<Citation>,
+    pub summary: PhiText,
+    pub for_clinician_review: bool,
+    pub signature: Option<SignatureRecord> = .None,
+}
+
+/// PHI-free audit event kind.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AuditEventKind {
+    CaseIntaken,
+    StateChanged { from: AssessmentState, to: AssessmentState },
+    KnowledgeQueried { source: KnowledgeSource, succeeded: bool },
+    ClinicianSigned { decision: ReviewDecision },
+    AssessmentReleased,
+    PipelineFailed { at_state: AssessmentState },
+}
+
+/// PHI-free audit event record.
+@derive(Eq, Show, std.Json)
+pub struct AuditEvent {
+    pub tenant_id: TenantId,
+    pub case_id: CaseId,
+    pub clinician_id: Option<ClinicianId> = .None,
+    pub timestamp_ns: EpochNs,
+    pub kind: AuditEventKind,
+    pub prev_hash: HashDigest,
+    pub entry_hash: HashDigest,
+}

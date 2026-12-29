@@ -1,0 +1,214 @@
+namespace orvexa.domain
+
+/// Lifecycle states of a clinical assessment.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AssessmentState {
+    Intake,
+    Routed,
+    Assigned,
+    Retrieving,
+    Synthesized,
+    InReview,
+    Rejected,
+    Signed,
+    Released,
+    Failed,
+}
+
+/// Declarative transition table row encoding state-machine invariants as data.
+@derive(Copy, Eq, Show)
+pub struct TransitionRule {
+    pub from: AssessmentState,
+    pub to: AssessmentState,
+    pub requires_agent: bool,
+    pub requires_citations: bool,
+    pub requires_signature: bool,
+    pub is_retry: bool,
+}
+
+/// Complete legal transition table for `AssessmentState` as pure data.
+pub const LEGAL_TRANSITIONS: [TransitionRule; 16] = [
+    TransitionRule { from: .Intake, to: .Routed, requires_agent: false, requires_citations: false, requires_signature: false, is_retry: false },
+    TransitionRule { from: .Intake, to: .Failed, requires_agent: false, requires_citations: false, requires_signature: false, is_retry: false },
+    TransitionRule { from: .Routed, to: .Assigned, requires_agent: true, requires_citations: false, requires_signature: false, is_retry: false },
+    TransitionRule { from: .Routed, to: .Failed, requires_agent: false, requires_citations: false, requires_signature: false, is_retry: false },
+    TransitionRule { from: .Assigned, to: .Retrieving, requires_agent: true, requires_citations: false, requires_signature: false, is_retry: false },
+    TransitionRule { from: .Assigned, to: .Failed, requires_agent: false, requires_citations: false, requires_signature: false, is_retry: false },
+    TransitionRule { from: .Retrieving, to: .Synthesized, requires_agent: true, requires_citations: true, requires_signature: false, is_retry: false },
+    TransitionRule { from: .Retrieving, to: .Failed, requires_agent: false, requires_citations: false, requires_signature: false, is_retry: false },
+    TransitionRule { from: .Synthesized, to: .InReview, requires_agent: true, requires_citations: true, requires_signature: false, is_retry: false },
+    TransitionRule { from: .Synthesized, to: .Failed, requires_agent: false, requires_citations: false, requires_signature: false, is_retry: false },
+    TransitionRule { from: .InReview, to: .Signed, requires_agent: true, requires_citations: true, requires_signature: true, is_retry: false },
+    TransitionRule { from: .InReview, to: .Rejected, requires_agent: true, requires_citations: true, requires_signature: false, is_retry: false },
+    TransitionRule { from: .InReview, to: .Failed, requires_agent: false, requires_citations: false, requires_signature: false, is_retry: false },
+    TransitionRule { from: .Signed, to: .Released, requires_agent: true, requires_citations: true, requires_signature: true, is_retry: false },
+    TransitionRule { from: .Rejected, to: .Routed, requires_agent: false, requires_citations: false, requires_signature: false, is_retry: true },
+    TransitionRule { from: .Failed, to: .Intake, requires_agent: false, requires_citations: false, requires_signature: false, is_retry: true },
+]
+
+/// PHI-free domain error values.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DomainError {
+    IllegalTransition { from: AssessmentState, to: AssessmentState },
+    MissingSignature,
+    MissingAgent,
+    AlreadyAssigned,
+    MissingCitations,
+    RetryBudgetExhausted,
+    ImmutableAfterSign,
+    InvalidVitals,
+}
+
+/// Looks up `(from, to)` in `LEGAL_TRANSITIONS`.
+pub fn find_transition_rule(from: AssessmentState, to: AssessmentState) -> Option<TransitionRule> {
+    for rule in LEGAL_TRANSITIONS {
+        if rule.from == from && rule.to == to {
+            return .Some(rule)
+        }
+    }
+    .None
+}
+
+/// Pure predicate checking whether `(from, to)` is present in `LEGAL_TRANSITIONS`.
+pub fn is_legal_transition(from: AssessmentState, to: AssessmentState) -> bool {
+    find_transition_rule(from, to).is_some()
+}
+
+/// Returns whether an assessment in `state` is awaiting clinician review.
+pub fn AssessmentState.is_for_clinician_review(state: AssessmentState) -> bool {
+    match state {
+        .InReview => true,
+        _ => false,
+    }
+}
+
+/// Returns whether `state` is immutable once entered (`Signed` or `Released`).
+pub fn AssessmentState.is_signed_or_released(state: AssessmentState) -> bool {
+    match state {
+        .Signed | .Released => true,
+        _ => false,
+    }
+}
+
+/// Pure state-machine record enforcing clinical airlock & single-agent assignment invariants.
+@derive(Eq)
+pub struct CaseLifecycle {
+    pub case_id: CaseId,
+    pub tenant_id: TenantId,
+    pub state: AssessmentState,
+    pub assigned_agent: Option<AgentLabel> = .None,
+    pub retry_count: RetryCount = RetryCount(0),
+    pub assessment: Option<AssessmentOutput> = .None,
+    pub signature: Option<SignatureRecord> = .None,
+}
+
+/// Creates a new `CaseLifecycle` in `AssessmentState.Intake`.
+pub fn CaseLifecycle.new(case_id: CaseId, tenant_id: TenantId) -> CaseLifecycle {
+    CaseLifecycle {
+        case_id,
+        tenant_id,
+        state: .Intake,
+    }
+}
+
+/// Optional transition payload passed when entering `Assigned`, `Synthesized`, or `Signed`.
+@derive(Eq)
+pub struct TransitionPayload {
+    pub agent: Option<AgentLabel> = .None,
+    pub assessment: Option<AssessmentOutput> = .None,
+    pub signature: Option<SignatureRecord> = .None,
+}
+
+/// Transitions `lifecycle` to `next`, validating preconditions against `LEGAL_TRANSITIONS`.
+pub fn CaseLifecycle.transition(
+    move lc: CaseLifecycle,
+    next: AssessmentState,
+    move payload: TransitionPayload = TransitionPayload {},
+) -> CaseLifecycle fails { DomainError } {
+    let from: AssessmentState = lc.state
+    if from is .Released {
+        fail .ImmutableAfterSign
+    }
+    let .Some(rule) = find_transition_rule(from, next) else {
+        fail .IllegalTransition { from, to: next }
+    }
+
+    if from is .Signed && !(next is .Released) {
+        fail .ImmutableAfterSign
+    }
+
+    let TransitionPayload { agent, assessment, signature } = move payload
+
+    let next_agent: Option<AgentLabel> = match (lc.assigned_agent, agent) {
+        (.Some(existing), .Some(incoming)) => {
+            if from is .Routed || existing != incoming {
+                fail .AlreadyAssigned
+            }
+            .Some(existing)
+        },
+        (.Some(existing), .None) => .Some(existing),
+        (.None, .Some(incoming)) => .Some(incoming),
+        (.None, .None) => .None,
+    }
+
+    if rule.requires_agent && next_agent.is_none() {
+        fail .MissingAgent
+    }
+
+    let next_assessment: Option<AssessmentOutput> = match move assessment {
+        .Some(a) => .Some(a),
+        .None => lc.assessment,
+    }
+
+    if rule.requires_citations {
+        match next_assessment {
+            .Some(a) => {
+                if a.citations.is_empty() {
+                    fail .MissingCitations
+                }
+            },
+            .None => fail .MissingCitations,
+        }
+    }
+
+    let next_sig: Option<SignatureRecord> = match (lc.signature, signature) {
+        (.Some(existing), .Some(_)) => fail .ImmutableAfterSign,
+        (.Some(existing), .None) => .Some(existing),
+        (.None, .Some(incoming)) => .Some(incoming),
+        (.None, .None) => .None,
+    }
+
+    if rule.requires_signature {
+        let .Some(sig) = next_sig else {
+            fail .MissingSignature
+        }
+        if sig.decision is .Rejected {
+            fail .IllegalTransition { from, to: next }
+        }
+    }
+
+    let next_retries: RetryCount = if rule.is_retry {
+        let .Some(r) = RetryCount.next(lc.retry_count) else {
+            fail .RetryBudgetExhausted
+        }
+        r
+    } else {
+        lc.retry_count
+    }
+
+    let cleared_agent: Option<AgentLabel> = if next is .Intake || next is .Routed {
+        .None
+    } else {
+        next_agent
+    }
+
+    CaseLifecycle {
+        case_id: lc.case_id,
+        tenant_id: lc.tenant_id,
+        state: next,
+        assigned_agent: cleared_agent,
+        retry_count: next_retries,
+        assessment: next_assessment,
+        signature: next_sig,
+    }
+}
