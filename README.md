@@ -1,14 +1,14 @@
 <p align="center">
-  <img src="docs/assets/blood-logo.png" alt="Blood programming language logo" width="300">
+  <a href="https://github.com/anomalyco/blood"><img src="docs/assets/blood-logo.png" alt="Blood programming language logo" width="300"></a>
   <br>
-  <sub><b>Designed &amp; built with the Blood programming language</b></sub>
+  <sub><b>Designed &amp; built with the <a href="https://github.com/anomalyco/blood">Blood programming language</a></b></sub>
 </p>
 
 # Orvexa — Clinical Decision-Support Workstation in Blood
 
-**A multi-tenant clinical AI decision-support system, written end to end in the Blood programming language. It runs as a GPU-rendered desktop workstation, a WebAssembly client, a loopback JSON API and an operator TUI.**
+**A multi-tenant clinical AI decision-support system, written end to end in the [Blood programming language](https://github.com/anomalyco/blood). It runs as a GPU-rendered desktop workstation, a WebAssembly client, a loopback JSON API and an operator TUI.**
 
-![Designed & Built with Blood](https://img.shields.io/badge/Designed%20%26%20Built%20with-Blood%200.0.26-8b1e2d?style=flat-square)
+[![Designed & Built with Blood](https://img.shields.io/badge/Designed%20%26%20Built%20with-Blood%200.0.26-8b1e2d?style=flat-square)](https://github.com/anomalyco/blood)
 ![Tests](https://img.shields.io/badge/tests-54%2F54%20passing-2ea44f?style=flat-square)
 ![Unsafe](https://img.shields.io/badge/std.Unsafe-0%20uses-1f6feb?style=flat-square)
 ![Targets](https://img.shields.io/badge/targets-win--x64%20%7C%20wasm32%20%7C%20wasip1-5a6b7b?style=flat-square)
@@ -22,7 +22,7 @@
 
 ## 1. Why build it in Blood?
 
-Orvexa exists to **stress-test the Blood language on a real, safety-sensitive system** instead of toy examples. Clinical decision support is a demanding fit for a young language, because:
+Orvexa exists to **stress-test the [Blood](https://github.com/anomalyco/blood) language on a real, safety-sensitive system** instead of toy examples. Clinical decision support is a demanding fit for a young language, because:
 
 - **Safety rules must hold, not just usually hold.** An AI assessment must never reach `Released` without a clinician signature.
 - **Patient data (PHI) must stay contained.** It must never reach logs, traces or error messages.
@@ -180,7 +180,7 @@ orvexa/
 
 ### Prerequisites
 
-- **Blood toolchain `0.0.26`**, pinned in [`workspace.blood`](workspace.blood) and [`docs/VERSIONS.md`](docs/VERSIONS.md).
+- **Blood toolchain `0.0.26`** from [anomalyco/blood](https://github.com/anomalyco/blood) (compiler, stdlib and the `pkg/*` packages Orvexa uses), pinned in [`workspace.blood`](workspace.blood) and [`docs/VERSIONS.md`](docs/VERSIONS.md).
 - **LLVM** (`clang`, `lld-link`, `wasm-ld`) on `PATH`. Tested with LLVM 23.1.7.
 - **Windows 10/11 x64** for the native desktop app (D3D12). The wasm and WASI builds work on any host.
 - **Python 3.10+**, only for the benchmark script and the background-image converter.
@@ -228,6 +228,8 @@ python scripts/bench.py
 ---
 
 ## 7. Documentation
+
+- **Blood language:** [github.com/anomalyco/blood](https://github.com/anomalyco/blood) is the official repository: compiler, standard library, guides and the `pkg/ui`, `pkg/http`, `pkg/verify`, `pkg/otel` and other packages used here.
 
 - [`docs/BLOOD_NOTES.md`](docs/BLOOD_NOTES.md): Blood feature → `file:line` index, plus every pre-alpha workaround
 - [`docs/DECISIONS.md`](docs/DECISIONS.md): architecture decisions (D-001 …)
