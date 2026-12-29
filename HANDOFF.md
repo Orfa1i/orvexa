@@ -68,7 +68,7 @@ All 12 checks passed sequentially on a fresh temporary `--db` store:
 **Done**
 - `DESIGN_BLUEPRINT.md` (`75af3bd`): full trust/UX/formal blueprint, red-teamed against the real code. It found 5 defects outside the `pkg/verify` proof boundary and indexes 18 patches (P-1…P-18).
 - `7d696a2`: P-7 version CAS (Memory + Pg SQL), P-2 store guard + migration 002 triggers, P-3 audit-before-commit with no swallowed audit errors.
-- Next commit: P-1. `TokenRole` + signer-bound tokens; review/release require `ClinicianSigner`; server-minted `SignatureId`; `CaseReviewRequest { action, expected_version, edited_summary? }`; `version` on case DTOs.
+- `65280e3`: P-1. `TokenRole` + signer-bound tokens; review/release require `ClinicianSigner`; server-minted `SignatureId`; `CaseReviewRequest { action, expected_version, edited_summary? }`; `version` on case DTOs.
 
 **Verification (this session)**
 - `blood check` ok · `blood lint` 0 findings · `blood test --all-reaching` 51/51 · `blood test --release --all-reaching --skip-tag vm` 50/50.
