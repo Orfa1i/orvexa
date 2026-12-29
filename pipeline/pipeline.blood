@@ -1,1 +1,1041 @@
 namespace orvexa.pipeline
+
+/// Explicit clinical decision-support safety banner required on every synthesized output.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ReviewNotice {
+    ForClinicianReviewDecisionSupportOnly,
+}
+
+/// Returns the canonical human-readable clinical safety banner string.
+pub fn ReviewNotice.text(n: ReviewNotice) -> view str {
+    match n {
+        .ForClinicianReviewDecisionSupportOnly => "FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY",
+    }
+}
+
+/// PHI-free pipeline orchestration error.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PipelineError {
+    DomainViolation { err: orvexa.domain.DomainError },
+    StoreFailure { err: orvexa.store.StoreError },
+    AuditFailure { err: orvexa.audit.AuditError },
+    KnowledgeFailure { err: orvexa.knowledge.KnowledgeError },
+    EffectFailure { err: orvexa.effects.EffectError },
+    CaseAlreadyLeased,
+    CaseNotFound,
+    InvalidReviewState,
+    MissingAssessment,
+    MissingReviewNotice,
+    TaskFailed,
+}
+
+/// Linear exclusive specialist-agent lease guaranteeing at the type level that a case
+/// is assigned to at most one specialist agent at a time and never leaked on error paths.
+pub linear struct AgentLease {
+    priv tenant_id: orvexa.domain.TenantId,
+    priv case_id: orvexa.domain.CaseId,
+    priv agent: orvexa.domain.AgentLabel,
+    priv leased_at_ns: orvexa.domain.EpochNs,
+}
+
+pub fn AgentLease.tenant_id(lease: AgentLease) -> orvexa.domain.TenantId {
+    lease.tenant_id
+}
+
+pub fn AgentLease.case_id(lease: AgentLease) -> orvexa.domain.CaseId {
+    lease.case_id
+}
+
+pub fn AgentLease.agent(lease: AgentLease) -> orvexa.domain.AgentLabel {
+    lease.agent
+}
+
+pub fn AgentLease.leased_at_ns(lease: AgentLease) -> orvexa.domain.EpochNs {
+    lease.leased_at_ns
+}
+
+/// Thread-safe / fiber-safe registry backing active `AgentLease` mutual exclusion.
+pub struct LeaseBook {
+    priv inner: std.sync.Shared<std.sync.Mutex<Map<(u64, u64), orvexa.domain.AgentLabel>>>,
+}
+
+/// Creates a new empty `LeaseBook`. Must be closed with `LeaseBook.close(move book)`.
+pub fn LeaseBook.new() -> LeaseBook {
+    LeaseBook {
+        inner: std.sync.Shared.new_mutex(Map.new()),
+    }
+}
+
+/// Increments the atomic reference count to pass a handle into a concurrent `fork` task.
+pub fn LeaseBook.share(book: LeaseBook) -> LeaseBook {
+    LeaseBook {
+        inner: book.inner.share(),
+    }
+}
+
+/// Releases one `LeaseBook` handle.
+pub fn LeaseBook.close(move book: LeaseBook) {
+    let LeaseBook { inner } = move book
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Returns the number of currently active agent leases across all tenants.
+pub fn LeaseBook.active_count(book: LeaseBook) -> u64 {
+    std.sync.Shared.with_mutex(book.inner, |mut m| -> u64 { m.len() })
+}
+
+/// Atomically acquires an exclusive linear `AgentLease` for `(tenant_id, case_id)`.
+/// Fails `PipelineError.CaseAlreadyLeased` if any agent currently holds a lease for that case.
+pub fn acquire_agent_lease(
+    book: LeaseBook,
+    tenant_id: orvexa.domain.TenantId,
+    case_id: orvexa.domain.CaseId,
+    agent: orvexa.domain.AgentLabel,
+    now_ns: orvexa.domain.EpochNs,
+) -> AgentLease fails { PipelineError } {
+    let tid_u64: u64 = tenant_id.id()
+    let cid_u64: u64 = case_id.id()
+    let key: (u64, u64) = (tid_u64, cid_u64)
+    let acquired: bool = std.sync.Shared.with_mutex(book.inner, |mut m| -> bool {
+        if m.contains(key) {
+            false
+        } else {
+            m.insert(key, agent)
+            true
+        }
+    })
+    if !acquired {
+        fail .CaseAlreadyLeased
+    }
+    AgentLease {
+        tenant_id,
+        case_id,
+        agent,
+        leased_at_ns: now_ns,
+    }
+}
+
+/// Releases and consumes a linear `AgentLease`, freeing `(tenant_id, case_id)` in `book`.
+pub fn AgentLease.release(move lease: AgentLease, book: LeaseBook) {
+    let AgentLease { tenant_id, case_id, .. } = move lease
+    let tid_u64: u64 = tenant_id.id()
+    let cid_u64: u64 = case_id.id()
+    let key: (u64, u64) = (tid_u64, cid_u64)
+    std.sync.Shared.with_mutex(book.inner, |mut m| {
+        let _ = m.remove(key)
+    })
+}
+
+/// Clinician action at the mandatory review airlock.
+/// Intentionally does NOT derive `Show` when carrying `PhiText`.
+@derive(Eq)
+pub enum ClinicianAction {
+    Accept {
+        signature_id: orvexa.domain.SignatureId,
+        clinician_id: orvexa.domain.ClinicianId,
+    },
+    EditAndSign {
+        signature_id: orvexa.domain.SignatureId,
+        clinician_id: orvexa.domain.ClinicianId,
+        edited_summary: orvexa.domain.PhiText,
+    },
+    Reject {
+        signature_id: orvexa.domain.SignatureId,
+        clinician_id: orvexa.domain.ClinicianId,
+    },
+}
+
+/// Output returned after synthesis enters `InReview`, awaiting clinician sign-off.
+/// Contains `PhiText` via `CaseLifecycle`, so intentionally does NOT derive `Show`.
+@derive(Eq)
+pub struct ReviewEnvelope {
+    pub lifecycle: orvexa.domain.CaseLifecycle,
+    pub routing: orvexa.agents.RoutingDecision,
+    pub evidence_statuses: Vec<orvexa.knowledge.SourceAttemptStatus>,
+    pub review_notice: ReviewNotice,
+}
+
+/// Output returned strictly after clinician sign-off (`Signed` -> `Released`).
+/// Contains `PhiText`, so intentionally does NOT derive `Show`.
+@derive(Eq)
+pub struct ReleasedRecord {
+    pub lifecycle: orvexa.domain.CaseLifecycle,
+    pub output: orvexa.domain.AssessmentOutput,
+    pub signature: orvexa.domain.SignatureRecord,
+    pub review_notice: ReviewNotice,
+}
+
+priv fn hash_case_payload(pcase: orvexa.domain.PatientCase) -> orvexa.domain.HashDigest fails { PipelineError } {
+    let h = try {
+        orvexa.audit.hash_phi_digest(pcase.chief_complaint)?
+    } catch {
+        err => fail .AuditFailure { err },
+    }
+    h
+}
+
+priv fn hash_assessment_payload(out: orvexa.domain.AssessmentOutput) -> orvexa.domain.HashDigest fails { PipelineError } {
+    let h = try {
+        orvexa.audit.hash_phi_digest(out.summary)?
+    } catch {
+        err => fail .AuditFailure { err },
+    }
+    h
+}
+
+priv fn hash_non_phi_tag(tag: str) -> orvexa.domain.HashDigest fails { PipelineError } {
+    try {
+        orvexa.audit.hash_payload_str(tag)?
+    } catch {
+        err => fail .AuditFailure { err },
+    }
+}
+
+priv fn record_ticket_ok(
+    move ticket: orvexa.audit.AuditTicket,
+    kind: orvexa.domain.AuditEventKind,
+    payload_hash: orvexa.domain.HashDigest,
+    clinician_id: Option<orvexa.domain.ClinicianId> = .None,
+) -> orvexa.audit.AuditRecord needs { orvexa.audit.AuditStore, orvexa.effects.Clock, orvexa.effects.AuditSink } fails { PipelineError } {
+    try {
+        orvexa.audit.AuditTicket.record_ok(move ticket, kind, payload_hash, clinician_id)?
+    } catch {
+        err => fail .AuditFailure { err },
+    }
+}
+
+priv fn record_ticket_failure_best_effort(
+    move ticket: orvexa.audit.AuditTicket,
+    payload_hash: orvexa.domain.HashDigest,
+    clinician_id: Option<orvexa.domain.ClinicianId> = .None,
+) needs { orvexa.audit.AuditStore, orvexa.effects.Clock, orvexa.effects.AuditSink } {
+    let _ = (try orvexa.audit.AuditTicket.record_failure(move ticket, payload_hash, clinician_id)).ok()
+}
+
+priv fn save_case_with_tx(
+    scope: orvexa.store.TenantScope,
+    pcase: orvexa.domain.PatientCase,
+    lc: orvexa.domain.CaseLifecycle,
+    idempotency_key: Option<str>,
+    now_ns: orvexa.domain.EpochNs,
+) -> orvexa.domain.CaseLifecycle needs { orvexa.store.Store } fails { PipelineError } {
+    try {
+        orvexa.store.save_case_once(scope, pcase, lc, idempotency_key, now_ns)?
+    } catch {
+        err => fail .StoreFailure { err },
+    }
+}
+
+priv fn save_lifecycle_with_tx(
+    scope: orvexa.store.TenantScope,
+    lc: orvexa.domain.CaseLifecycle,
+    now_ns: orvexa.domain.EpochNs,
+) -> orvexa.domain.CaseLifecycle needs { orvexa.store.Store } fails { PipelineError } {
+    let tx = try {
+        orvexa.store.begin_tx(scope, .Immediate)?
+    } catch {
+        err => fail .StoreFailure { err },
+    }
+    let res = try {
+        tx.save_lifecycle(scope, lc, now_ns)?
+    } catch {
+        err => {
+            orvexa.store.DbTx.rollback_quiet(move tx)
+            fail .StoreFailure { err }
+        },
+    }
+    try {
+        orvexa.store.DbTx.commit(move tx)?
+    } catch {
+        err => fail .StoreFailure { err },
+    }
+    res
+}
+
+priv fn transition_lifecycle(
+    move lc: orvexa.domain.CaseLifecycle,
+    next: orvexa.domain.AssessmentState,
+    move payload: orvexa.domain.TransitionPayload = orvexa.domain.TransitionPayload {},
+) -> orvexa.domain.CaseLifecycle fails { PipelineError } {
+    try {
+        orvexa.domain.CaseLifecycle.transition(move lc, next, move payload)?
+    } catch {
+        err => fail .DomainViolation { err },
+    }
+}
+
+priv fn persist_failed_state(
+    scope: orvexa.store.TenantScope,
+    move lc: orvexa.domain.CaseLifecycle,
+    now_ns: orvexa.domain.EpochNs,
+) needs { orvexa.store.Store } {
+    let res: Result<orvexa.domain.CaseLifecycle, orvexa.domain.DomainError> =
+        try orvexa.domain.CaseLifecycle.transition(move lc, .Failed)
+    if move res is .Ok(failed_lc) {
+        let _ = (try save_lifecycle_with_tx(scope, failed_lc, now_ns)).ok()
+    }
+}
+
+/// Stage 1: Clinical Case Intake (`-> Intake`).
+/// Validates hemodynamic vitals consistency, persists initial case in `Store`,
+/// and appends a hash-chained `.CaseIntaken` audit record via linear `AuditTicket`.
+pub fn intake_case(
+    scope: orvexa.store.TenantScope,
+    pcase: orvexa.domain.PatientCase,
+    idempotency_key: Option<str> = .None,
+) -> orvexa.domain.CaseLifecycle needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+} fails { PipelineError } {
+    let tid = scope.tenant_id()
+    let cid = pcase.case_id
+    if pcase.tenant_id != tid {
+        fail .StoreFailure { err: .TenantMismatch }
+    }
+    let ph = hash_case_payload(pcase)?
+    let ticket = orvexa.audit.begin_step(tid, cid, .Intake)
+
+    if !orvexa.domain.Vitals.is_hemodynamically_consistent(pcase.vitals) {
+        record_ticket_failure_best_effort(move ticket, ph)
+        fail .DomainViolation { err: .InvalidVitals }
+    }
+
+    let now_ns = orvexa.effects.Clock.now_ns()
+    let lc0 = orvexa.domain.CaseLifecycle.new(cid, tid)
+    let saved = try {
+        save_case_with_tx(scope, pcase, lc0, idempotency_key, now_ns)?
+    } catch {
+        err => {
+            record_ticket_failure_best_effort(move ticket, ph)
+            fail err
+        },
+    }
+    let _ = record_ticket_ok(move ticket, .CaseIntaken, ph)?
+    orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "case_intaken")
+    saved
+}
+
+/// Stage 2: Router (`Intake -> Routed`).
+pub fn route_case(
+    scope: orvexa.store.TenantScope,
+    move lc: orvexa.domain.CaseLifecycle,
+    pcase: orvexa.domain.PatientCase,
+) -> (orvexa.domain.CaseLifecycle, orvexa.agents.RoutingDecision) needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+} fails { PipelineError } {
+    let tid = scope.tenant_id()
+    let cid = lc.case_id
+    let from_state = lc.state
+    let ph = hash_non_phi_tag("route")?
+    let ticket = orvexa.audit.begin_step(tid, cid, .Routed)
+    let decision = orvexa.agents.classify_case(pcase)
+
+    let lc_routed = try {
+        let next_lc = transition_lifecycle(move lc, .Routed)?
+        save_lifecycle_with_tx(scope, next_lc, orvexa.effects.Clock.now_ns())?
+    } catch {
+        err => {
+            record_ticket_failure_best_effort(move ticket, ph)
+            fail err
+        },
+    }
+    let _ = record_ticket_ok(move ticket, .StateChanged { from: from_state, to: .Routed }, ph)?
+    orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "case_routed")
+    (lc_routed, decision)
+}
+
+/// Stage 3: Specialist Agent Assignment (`Routed -> Assigned`), protected by linear `AgentLease`.
+pub fn assign_specialist_agent(
+    scope: orvexa.store.TenantScope,
+    book: LeaseBook,
+    move lc: orvexa.domain.CaseLifecycle,
+    decision: orvexa.agents.RoutingDecision,
+) -> (orvexa.domain.CaseLifecycle, AgentLease) needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+} fails { PipelineError } {
+    let tid = scope.tenant_id()
+    let cid = lc.case_id
+    let ph = hash_non_phi_tag("assign")?
+    let ticket = orvexa.audit.begin_step(tid, cid, .Assigned)
+    let now_ns = orvexa.effects.Clock.now_ns()
+
+    let lease = try {
+        acquire_agent_lease(book, tid, cid, decision.agent_label, now_ns)?
+    } catch {
+        err => {
+            record_ticket_failure_best_effort(move ticket, ph)
+            fail err
+        },
+    }
+
+    let lc_assigned = try {
+        let next_lc = transition_lifecycle(
+            move lc,
+            .Assigned,
+            orvexa.domain.TransitionPayload { agent: .Some(decision.agent_label) },
+        )?
+        save_lifecycle_with_tx(scope, next_lc, now_ns)?
+    } catch {
+        err => {
+            AgentLease.release(move lease, book)
+            record_ticket_failure_best_effort(move ticket, ph)
+            fail err
+        },
+    }
+    let _ = try {
+        record_ticket_ok(move ticket, .StateChanged { from: .Routed, to: .Assigned }, ph)?
+    } catch {
+        err => {
+            AgentLease.release(move lease, book)
+            fail err
+        },
+    }
+    orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "specialist_agent_assigned")
+    (lc_assigned, lease)
+}
+
+priv fn audit_knowledge_statuses(
+    tid: orvexa.domain.TenantId,
+    cid: orvexa.domain.CaseId,
+    statuses: Vec<orvexa.knowledge.SourceAttemptStatus>,
+) needs {
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+} fails { PipelineError } {
+    for st in statuses {
+        let ph = hash_non_phi_tag("source_query")?
+        let t_src = orvexa.audit.begin_step(tid, cid, .Retrieving)
+        let _ = record_ticket_ok(
+            move t_src,
+            .KnowledgeQueried { source: st.source, succeeded: st.succeeded },
+            ph,
+        )?
+    }
+}
+
+/// Stages 4–5: Knowledge Retrieval -> Synthesis -> Clinician Review Airlock (`Assigned -> Retrieving -> Synthesized -> InReview`).
+/// Consumes the linear `AgentLease` and linear `AuditTicket`s on every path (success or failure).
+pub fn retrieve_synthesize_to_review(
+    scope: orvexa.store.TenantScope,
+    book: LeaseBook,
+    move lease: AgentLease,
+    move lc: orvexa.domain.CaseLifecycle,
+    pcase: orvexa.domain.PatientCase,
+    decision: orvexa.agents.RoutingDecision,
+    endpoints: orvexa.knowledge.KnowledgeEndpoints,
+    retry_cfg: orvexa.knowledge.KnowledgeRetryConfig,
+) -> ReviewEnvelope needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+    orvexa.effects.HttpCall,
+    std.sys.Clock,
+} fails { PipelineError } {
+    let tid = scope.tenant_id()
+    let cid = lc.case_id
+
+    // Precompute non-PHI audit hashes before consuming `lease` on any step
+    let (ret_ph, syn_fail_ph) = match (try {
+        let a = hash_non_phi_tag("retrieving")?
+        let b = hash_non_phi_tag("synthesis_failed")?
+        (a, b)
+    }) {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            AgentLease.release(move lease, book)
+            fail err
+        },
+    }
+    let t_ret = orvexa.audit.begin_step(tid, cid, .Retrieving)
+    let lc_ret = try {
+        let next_lc = transition_lifecycle(move lc, .Retrieving)?
+        save_lifecycle_with_tx(scope, next_lc, orvexa.effects.Clock.now_ns())?
+    } catch {
+        err => {
+            AgentLease.release(move lease, book)
+            record_ticket_failure_best_effort(move t_ret, ret_ph)
+            fail err
+        },
+    }
+    let _ = try {
+        record_ticket_ok(move t_ret, .StateChanged { from: .Assigned, to: .Retrieving }, ret_ph)?
+    } catch {
+        err => {
+            AgentLease.release(move lease, book)
+            fail err
+        },
+    }
+
+    // Retrieve external evidence (partial failures degrade ConfidenceBand & SourceMask, never fabricate citations)
+    let evidence = orvexa.knowledge.retrieve_clinical_evidence(
+        endpoints,
+        retry_cfg,
+        pcase,
+        decision.specialty,
+    )
+    try {
+        audit_knowledge_statuses(tid, cid, evidence.statuses)?
+    } catch {
+        err => {
+            AgentLease.release(move lease, book)
+            fail err
+        },
+    }
+
+    // Synthesis (`Retrieving -> Synthesized`)
+    let t_syn = orvexa.audit.begin_step(tid, cid, .Synthesized)
+    let lc_fail_copy = lc_ret.clone()
+
+    let assessment_res: Result<orvexa.domain.AssessmentOutput, orvexa.knowledge.KnowledgeError> = try {
+        orvexa.agents.synthesize_with_agent(
+            pcase,
+            decision,
+            endpoints,
+            retry_cfg,
+            evidence,
+        )?
+    }
+    let assessment = match move assessment_res {
+        .Ok(out) => move out,
+        .Err(kerr) => {
+            AgentLease.release(move lease, book)
+            record_ticket_failure_best_effort(move t_syn, syn_fail_ph)
+            persist_failed_state(scope, move lc_fail_copy, orvexa.effects.Clock.now_ns())
+            fail .KnowledgeFailure { err: kerr }
+        },
+    }
+
+    let syn_ph = match (try hash_assessment_payload(assessment)) {
+        .Ok(h) => h,
+        .Err(err) => {
+            AgentLease.release(move lease, book)
+            record_ticket_failure_best_effort(move t_syn, syn_fail_ph)
+            fail err
+        },
+    }
+
+    let lc_syn = try {
+        let next_lc = transition_lifecycle(
+            move lc_ret,
+            .Synthesized,
+            orvexa.domain.TransitionPayload { assessment: .Some(assessment) },
+        )?
+        save_case_with_tx(scope, pcase, next_lc, .None, orvexa.effects.Clock.now_ns())?
+    } catch {
+        err => {
+            AgentLease.release(move lease, book)
+            record_ticket_failure_best_effort(move t_syn, syn_ph)
+            fail err
+        },
+    }
+    let _ = try {
+        record_ticket_ok(move t_syn, .StateChanged { from: .Retrieving, to: .Synthesized }, syn_ph)?
+    } catch {
+        err => {
+            AgentLease.release(move lease, book)
+            fail err
+        },
+    }
+
+    // Enter Clinician Review Airlock (`Synthesized -> InReview`)
+    let t_rev = orvexa.audit.begin_step(tid, cid, .InReview)
+    let lc_rev = try {
+        let next_lc = transition_lifecycle(move lc_syn, .InReview)?
+        save_case_with_tx(scope, pcase, next_lc, .None, orvexa.effects.Clock.now_ns())?
+    } catch {
+        err => {
+            AgentLease.release(move lease, book)
+            record_ticket_failure_best_effort(move t_rev, syn_ph)
+            fail err
+        },
+    }
+    AgentLease.release(move lease, book)
+    let _ = record_ticket_ok(move t_rev, .StateChanged { from: .Synthesized, to: .InReview }, syn_ph)?
+    orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "assessment_in_review")
+
+    ReviewEnvelope {
+        lifecycle: lc_rev,
+        routing: decision,
+        evidence_statuses: evidence.statuses,
+        review_notice: .ForClinicianReviewDecisionSupportOnly,
+    }
+}
+
+/// Runs the clinical pipeline from intake through clinician review airlock (`Intake -> InReview`).
+pub fn run_until_review(
+    scope: orvexa.store.TenantScope,
+    book: LeaseBook,
+    pcase: orvexa.domain.PatientCase,
+    idempotency_key: Option<str>,
+    endpoints: orvexa.knowledge.KnowledgeEndpoints,
+    retry_cfg: orvexa.knowledge.KnowledgeRetryConfig,
+) -> ReviewEnvelope needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+    orvexa.effects.HttpCall,
+    std.sys.Clock,
+} fails { PipelineError } {
+    let lc0 = intake_case(scope, pcase, idempotency_key)?
+    let (lc1, decision) = route_case(scope, move lc0, pcase)?
+    let (lc2, lease) = assign_specialist_agent(scope, book, move lc1, decision)?
+    retrieve_synthesize_to_review(
+        scope,
+        book,
+        move lease,
+        move lc2,
+        pcase,
+        decision,
+        endpoints,
+        retry_cfg,
+    )?
+}
+
+/// Stage 6: Clinician Review Airlock (`InReview -> Signed` or `InReview -> Rejected -> Routed`).
+pub fn apply_clinician_review(
+    scope: orvexa.store.TenantScope,
+    move lc: orvexa.domain.CaseLifecycle,
+    pcase: orvexa.domain.PatientCase,
+    move action: ClinicianAction,
+    review_notice: ReviewNotice = .ForClinicianReviewDecisionSupportOnly,
+) -> orvexa.domain.CaseLifecycle needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+} fails { PipelineError } {
+    if !(review_notice is .ForClinicianReviewDecisionSupportOnly) {
+        fail .MissingReviewNotice
+    }
+    if !(lc.state is .InReview) {
+        fail .InvalidReviewState
+    }
+    let .Some(cur_out) = lc.assessment.clone() else {
+        fail .MissingAssessment
+    }
+    if !cur_out.for_clinician_review {
+        fail .MissingReviewNotice
+    }
+    let tid = scope.tenant_id()
+    let cid = lc.case_id
+    let now_ns = orvexa.effects.Clock.now_ns()
+
+    match move action {
+        .Accept { signature_id, clinician_id } => {
+            let sig = orvexa.domain.SignatureRecord {
+                signature_id,
+                clinician_id,
+                signed_at_ns: now_ns,
+                decision: .Accepted,
+            }
+            let ph = hash_assessment_payload(cur_out)?
+            let ticket = orvexa.audit.begin_step(tid, cid, .Signed)
+            let lc_signed = try {
+                let next_lc = transition_lifecycle(
+                    move lc,
+                    .Signed,
+                    orvexa.domain.TransitionPayload { signature: .Some(sig) },
+                )?
+                save_case_with_tx(scope, pcase, next_lc, .None, now_ns)?
+            } catch {
+                err => {
+                    record_ticket_failure_best_effort(move ticket, ph, .Some(clinician_id))
+                    fail err
+                },
+            }
+            let _ = record_ticket_ok(
+                move ticket,
+                .ClinicianSigned { decision: .Accepted },
+                ph,
+                .Some(clinician_id),
+            )?
+            orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "assessment_signed_accepted")
+            lc_signed
+        },
+        .EditAndSign { signature_id, clinician_id, edited_summary } => {
+            let edited_out = orvexa.domain.AssessmentOutput {
+                case_id: cur_out.case_id,
+                tenant_id: cur_out.tenant_id,
+                specialty: cur_out.specialty,
+                agent_label: cur_out.agent_label,
+                confidence: cur_out.confidence,
+                source_mask: cur_out.source_mask,
+                citations: cur_out.citations,
+                summary: edited_summary,
+                for_clinician_review: true,
+                signature: cur_out.signature,
+            }
+            let sig = orvexa.domain.SignatureRecord {
+                signature_id,
+                clinician_id,
+                signed_at_ns: now_ns,
+                decision: .EditedAndAccepted,
+            }
+            let ph = hash_assessment_payload(edited_out)?
+            let ticket = orvexa.audit.begin_step(tid, cid, .Signed)
+            let lc_signed = try {
+                let next_lc = transition_lifecycle(
+                    move lc,
+                    .Signed,
+                    orvexa.domain.TransitionPayload {
+                        assessment: .Some(move edited_out),
+                        signature: .Some(sig),
+                    },
+                )?
+                save_case_with_tx(scope, pcase, next_lc, .None, now_ns)?
+            } catch {
+                err => {
+                    record_ticket_failure_best_effort(move ticket, ph, .Some(clinician_id))
+                    fail err
+                },
+            }
+            let _ = record_ticket_ok(
+                move ticket,
+                .ClinicianSigned { decision: .EditedAndAccepted },
+                ph,
+                .Some(clinician_id),
+            )?
+            orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "assessment_signed_edited")
+            lc_signed
+        },
+        .Reject { signature_id, clinician_id } => {
+            let sig = orvexa.domain.SignatureRecord {
+                signature_id,
+                clinician_id,
+                signed_at_ns: now_ns,
+                decision: .Rejected,
+            }
+            let ph = hash_assessment_payload(cur_out)?
+            let t_rej = orvexa.audit.begin_step(tid, cid, .Rejected)
+            let lc_rej = try {
+                let next_lc = transition_lifecycle(
+                    move lc,
+                    .Rejected,
+                    orvexa.domain.TransitionPayload { signature: .Some(sig) },
+                )?
+                save_lifecycle_with_tx(scope, next_lc, now_ns)?
+            } catch {
+                err => {
+                    record_ticket_failure_best_effort(move t_rej, ph, .Some(clinician_id))
+                    fail err
+                },
+            }
+            let _ = record_ticket_ok(
+                move t_rej,
+                .ClinicianSigned { decision: .Rejected },
+                ph,
+                .Some(clinician_id),
+            )?
+
+            let r_ph = hash_non_phi_tag("reroute_after_reject")?
+            let t_reroute = orvexa.audit.begin_step(tid, cid, .Routed)
+            let lc_rerouted = try {
+                let next_lc = transition_lifecycle(move lc_rej, .Routed)?
+                save_lifecycle_with_tx(scope, next_lc, orvexa.effects.Clock.now_ns())?
+            } catch {
+                err => {
+                    record_ticket_failure_best_effort(move t_reroute, r_ph, .Some(clinician_id))
+                    fail err
+                },
+            }
+            let _ = record_ticket_ok(
+                move t_reroute,
+                .StateChanged { from: .Rejected, to: .Routed },
+                r_ph,
+                .Some(clinician_id),
+            )?
+            orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "assessment_rejected_rerouted")
+            lc_rerouted
+        },
+    }
+}
+
+/// Stage 7: Release Airlock (`Signed -> Released`).
+/// Enforces clinician signature presence, non-rejected decision, citations, and `ReviewNotice`.
+pub fn release_assessment(
+    scope: orvexa.store.TenantScope,
+    move lc: orvexa.domain.CaseLifecycle,
+    pcase: orvexa.domain.PatientCase,
+    review_notice: ReviewNotice = .ForClinicianReviewDecisionSupportOnly,
+) -> ReleasedRecord needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+} fails { PipelineError } {
+    if !(review_notice is .ForClinicianReviewDecisionSupportOnly) {
+        fail .MissingReviewNotice
+    }
+    let tid = scope.tenant_id()
+    let cid = lc.case_id
+    let fallback_ph = hash_non_phi_tag("release_check")?
+    let ticket = orvexa.audit.begin_step(tid, cid, .Released)
+
+    let .Some(out) = lc.assessment.clone() else {
+        record_ticket_failure_best_effort(move ticket, fallback_ph)
+        fail .MissingAssessment
+    }
+    let .Some(sig) = lc.signature else {
+        record_ticket_failure_best_effort(move ticket, fallback_ph)
+        fail .DomainViolation { err: .MissingSignature }
+    }
+    if sig.decision is .Rejected {
+        record_ticket_failure_best_effort(move ticket, fallback_ph, .Some(sig.clinician_id))
+        fail .DomainViolation { err: .IllegalTransition { from: lc.state, to: .Released } }
+    }
+
+    let ph = match (try hash_assessment_payload(out)) {
+        .Ok(h) => h,
+        .Err(err) => {
+            record_ticket_failure_best_effort(move ticket, fallback_ph, .Some(sig.clinician_id))
+            fail err
+        },
+    }
+    let now_ns = orvexa.effects.Clock.now_ns()
+    let lc_released = try {
+        let next_lc = transition_lifecycle(move lc, .Released)?
+        save_case_with_tx(scope, pcase, next_lc, .None, now_ns)?
+    } catch {
+        err => {
+            record_ticket_failure_best_effort(move ticket, ph, .Some(sig.clinician_id))
+            fail err
+        },
+    }
+    let _ = record_ticket_ok(
+        move ticket,
+        .AssessmentReleased,
+        ph,
+        .Some(sig.clinician_id),
+    )?
+    orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "assessment_released")
+
+    ReleasedRecord {
+        lifecycle: lc_released,
+        output: out,
+        signature: sig,
+        review_notice,
+    }
+}
+
+/// Retries a `.Failed` case back to `.Intake` (`Failed -> Intake`), consuming 1 retry budget unit.
+pub fn retry_failed_case(
+    scope: orvexa.store.TenantScope,
+    move lc: orvexa.domain.CaseLifecycle,
+) -> orvexa.domain.CaseLifecycle needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+} fails { PipelineError } {
+    let tid = scope.tenant_id()
+    let cid = lc.case_id
+    let ph = hash_non_phi_tag("retry_failed_case")?
+    let ticket = orvexa.audit.begin_step(tid, cid, .Intake)
+    let lc_intake = try {
+        let next_lc = transition_lifecycle(move lc, .Intake)?
+        save_lifecycle_with_tx(scope, next_lc, orvexa.effects.Clock.now_ns())?
+    } catch {
+        err => {
+            record_ticket_failure_best_effort(move ticket, ph)
+            fail err
+        },
+    }
+    let _ = record_ticket_ok(move ticket, .StateChanged { from: .Failed, to: .Intake }, ph)?
+    orvexa.effects.Log.info_event("orvexa.pipeline", tid, cid, "case_retried_to_intake")
+    lc_intake
+}
+
+/// Runs a complete end-to-end clinical case lifecycle (`Intake -> InReview -> Sign -> Release`),
+/// guaranteeing clinician review airlock and audit continuity.
+pub fn run_full_case_lifecycle(
+    scope: orvexa.store.TenantScope,
+    book: LeaseBook,
+    pcase: orvexa.domain.PatientCase,
+    idempotency_key: Option<str>,
+    endpoints: orvexa.knowledge.KnowledgeEndpoints,
+    retry_cfg: orvexa.knowledge.KnowledgeRetryConfig,
+    move action: ClinicianAction,
+) -> ReleasedRecord needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+    orvexa.effects.HttpCall,
+    std.sys.Clock,
+} fails { PipelineError } {
+    let env = run_until_review(
+        scope,
+        book,
+        pcase,
+        idempotency_key,
+        endpoints,
+        retry_cfg,
+    )?
+    let signed_lc = apply_clinician_review(
+        scope,
+        move env.lifecycle,
+        pcase,
+        move action,
+        env.review_notice,
+    )?
+    release_assessment(scope, move signed_lc, pcase, env.review_notice)?
+}
+
+// ---------------------------------------------------------------------------
+// Concurrent Multi-Case Pipeline Execution (`std.tasks.Tasks`)
+// ---------------------------------------------------------------------------
+
+/// Result emitted by a concurrent worker task for one clinical case.
+@derive(Eq)
+pub struct ConcurrentCaseOutcome {
+    pub case_id: orvexa.domain.CaseId,
+    pub tenant_id: orvexa.domain.TenantId,
+    pub specialty: orvexa.domain.Specialty,
+    pub agent_label: orvexa.domain.AgentLabel,
+    pub confidence: orvexa.domain.ConfidenceBand,
+    pub source_mask: orvexa.domain.SourceMask,
+    pub leased_ok: bool,
+    pub review_notice: ReviewNotice,
+    pub output: Option<orvexa.domain.AssessmentOutput> = .None,
+}
+
+priv fn execute_case_worker(
+    book: LeaseBook,
+    pcase: orvexa.domain.PatientCase,
+    endpoints: orvexa.knowledge.KnowledgeEndpoints,
+    retry_cfg: orvexa.knowledge.KnowledgeRetryConfig,
+    yield_first: bool,
+) -> Result<ConcurrentCaseOutcome, PipelineError> needs {
+    std.tasks.Tasks,
+    http.Client,
+    std.sys.Clock,
+    std.Log,
+} {
+    let tid = pcase.tenant_id
+    let cid = pcase.case_id
+    let decision = orvexa.agents.classify_case(pcase)
+    let raw_now: u64 = std.sys.Clock.now()
+    let now_ns = if raw_now == 0u64 { orvexa.domain.EpochNs(1) } else { orvexa.domain.EpochNs(raw_now) }
+
+    let lease_res: Result<AgentLease, PipelineError> = try {
+        acquire_agent_lease(book, tid, cid, decision.agent_label, now_ns)?
+    }
+    let lease = match move lease_res {
+        .Ok(l) => move l,
+        .Err(err) => return .Err(err),
+    }
+
+    if yield_first {
+        let sleep_res: Result<(), std.tasks.Cancelled> = try std.tasks.sleep(std.time.nanos(1_000_000u64))
+        if sleep_res is .Err(_) {
+            AgentLease.release(move lease, book)
+            return .Err(.TaskFailed)
+        }
+    }
+
+    let evidence = orvexa.knowledge.retrieve_clinical_evidence_via_client(
+        endpoints,
+        retry_cfg,
+        pcase,
+        decision.specialty,
+    )
+    let out_res: Result<orvexa.domain.AssessmentOutput, orvexa.knowledge.KnowledgeError> = try {
+        orvexa.agents.synthesize_with_agent_via_client(
+            pcase,
+            decision,
+            endpoints,
+            retry_cfg,
+            evidence,
+        )?
+    }
+    AgentLease.release(move lease, book)
+
+    match move out_res {
+        .Ok(out) => .Ok(ConcurrentCaseOutcome {
+            case_id: cid,
+            tenant_id: tid,
+            specialty: out.specialty,
+            agent_label: out.agent_label,
+            confidence: out.confidence,
+            source_mask: out.source_mask,
+            leased_ok: true,
+            review_notice: .ForClinicianReviewDecisionSupportOnly,
+            output: .Some(out),
+        }),
+        .Err(kerr) => .Err(.KnowledgeFailure { err: kerr }),
+    }
+}
+
+/// Executes multiple clinical cases concurrently under `std.tasks.Tasks`, using `LeaseBook`
+/// + linear `AgentLease` to guarantee at most one active specialist agent per case at a time.
+pub fn run_concurrent_cases(
+    move cases: Vec<orvexa.domain.PatientCase>,
+    endpoints: orvexa.knowledge.KnowledgeEndpoints,
+    retry_cfg: orvexa.knowledge.KnowledgeRetryConfig,
+    yield_on_even: bool = true,
+) -> Vec<Result<ConcurrentCaseOutcome, PipelineError>> needs {
+    std.tasks.Tasks,
+    http.Client,
+    std.sys.Clock,
+    std.Log,
+} {
+    let book = LeaseBook.new()
+    let n: u64 = cases.len()
+    let shared_cases = std.sync.Shared.new(move cases)
+    let shared_endpoints = std.sync.Shared.new(endpoints.clone())
+
+    let results: Vec<Result<ConcurrentCaseOutcome, PipelineError>> = scope {
+        let tasks: Vec<std.tasks.Task<Result<ConcurrentCaseOutcome, PipelineError>, std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<Result<ConcurrentCaseOutcome, PipelineError>, std.tasks.NoError>>()
+        for idx in 0u64..n {
+            let yield_flag: bool = yield_on_even && (idx % 2u64 == 0u64)
+
+            let t: std.tasks.Task<Result<ConcurrentCaseOutcome, PipelineError>, std.tasks.NoError> = fork {
+                let book_s = book.share()
+                let cases_s = shared_cases.share()
+                let ep_s = shared_endpoints.share()
+                let pcase = cases_s.with { xs => xs[idx].clone() }
+                let ep = ep_s.with { e => e.clone() }
+                std.sync.Shared.release(move cases_s)
+                std.sync.Shared.release(move ep_s)
+                let res = execute_case_worker(book_s, pcase, ep, retry_cfg, yield_flag)
+                LeaseBook.close(move book_s)
+                res
+            }
+            tasks.push_linear(move t)
+        }
+        let collected: Vec<Result<ConcurrentCaseOutcome, PipelineError>> = []
+        Vec.drain_with<std.tasks.Task<Result<ConcurrentCaseOutcome, PipelineError>, std.tasks.NoError>>(
+            move tasks,
+            |move t| {
+                collected.push(std.tasks.Task.join_ok<Result<ConcurrentCaseOutcome, PipelineError>>(move t))
+            },
+        )
+        collected
+    }
+
+    std.sync.Shared.release(move shared_cases)
+    std.sync.Shared.release(move shared_endpoints)
+    LeaseBook.close(move book)
+    results
+}

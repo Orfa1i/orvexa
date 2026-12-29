@@ -1,0 +1,134 @@
+namespace orvexa.agents
+
+priv fn make_case(
+    case_num: u64,
+    age_m: u16,
+    spo2: u8,
+    hr: u16,
+    sys: u16,
+    complaint: str,
+    icd_opt: Option<orvexa.domain.Icd10Code>,
+) -> orvexa.domain.PatientCase needs { std.test.Asserts } {
+    let .Some(cc) = orvexa.domain.PhiText.from_redacted(std.Redacted.new(complaint.clone())) else {
+        std.test.fail_msg("cc")
+        return make_case(case_num, age_m, spo2, hr, sys, "stub", .None)
+    }
+    let .Some(notes) = orvexa.domain.PhiText.from_redacted(std.Redacted.new("CANARY_PHI_AGENT_NOTES")) else {
+        std.test.fail_msg("notes")
+        return make_case(case_num, age_m, spo2, hr, sys, "stub", .None)
+    }
+    orvexa.domain.PatientCase {
+        case_id: orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(case_num)),
+        tenant_id: orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(1)),
+        patient_id: orvexa.domain.PatientOpaqueId.new(orvexa.domain.NonZeroId(500 + case_num)),
+        age_months: orvexa.domain.AgeMonths(age_m),
+        vitals: orvexa.domain.Vitals {
+            heart_rate: orvexa.domain.HeartRateBpm(hr),
+            systolic_bp: orvexa.domain.SystolicMmHg(sys),
+            diastolic_bp: orvexa.domain.DiastolicMmHg(75),
+            spo2: orvexa.domain.SpO2Pct(spo2),
+            resp_rate: orvexa.domain.RespRateBpm(16),
+            temp_tenths_c: orvexa.domain.TempTenthsC(370),
+        },
+        chief_complaint: cc,
+        clinical_notes: notes,
+        suspected_icd10: icd_opt.clone(),
+    }
+}
+
+test "Router classifies all 5 specialties accurately and uses strict agent labels" {
+    let c_im = make_case(1u64, 540u16, 98u8, 78u16, 122u16, "Persistent dyspepsia", orvexa.domain.Icd10Code.check("K21.9"))
+    let c_card = make_case(2u64, 660u16, 97u8, 92u16, 148u16, "Substernal chest pain", orvexa.domain.Icd10Code.check("I21.0"))
+    let c_neuro = make_case(3u64, 500u16, 99u8, 72u16, 130u16, "Acute focal weakness", orvexa.domain.Icd10Code.check("I63.9"))
+    let c_paed = make_case(4u64, 48u16, 99u8, 110u16, 96u16, "Otalgia and mild fever", .None)
+    let c_em = make_case(5u64, 480u16, 84u8, 146u16, 82u16, "Acute hypoxia", .None)
+
+    let r_im = classify_case(c_im)
+    let r_card = classify_case(c_card)
+    let r_neuro = classify_case(c_neuro)
+    let r_paed = classify_case(c_paed)
+    let r_em = classify_case(c_em)
+
+    assert r_im.specialty == .InternalMedicine && r_im.agent_label == .InternalMedicineAgent
+    assert r_card.specialty == .Cardiology && r_card.agent_label == .CardiologyAgent
+    assert r_neuro.specialty == .Neurology && r_neuro.agent_label == .NeurologyAgent
+    assert r_paed.specialty == .Paediatrics && r_paed.agent_label == .PaediatricsAgent
+    assert r_em.specialty == .EmergencyMedicine && r_em.agent_label == .EmergencyMedicineAgent
+
+    let profiles = all_specialist_profiles()
+    assert profiles.len() == 5u64
+    for p in profiles {
+        assert p.display_name.ends_with(" agent")
+        assert !p.display_name.contains("Dr.")
+    }
+    assert profiles[0u64].display_name == "Internal Medicine agent"
+    assert profiles[1u64].display_name == "Cardiology agent"
+    assert profiles[2u64].display_name == "Neurology agent"
+    assert profiles[3u64].display_name == "Paediatrics agent"
+    assert profiles[4u64].display_name == "Emergency Medicine agent"
+}
+
+test "synthesize_with_agent rejects empty citations without fabricating and stamps review notice" {
+    let pcase = make_case(10u64, 600u16, 98u8, 86u16, 134u16, "Chest tightness", orvexa.domain.Icd10Code.check("R07.9"))
+    let decision = classify_case(pcase)
+    assert decision.specialty == .Cardiology
+
+    let empty_ev = orvexa.knowledge.EvidenceBundle {
+        citations: [],
+        source_mask: orvexa.domain.SOURCE_MASK_NONE,
+        statuses: [],
+        any_degraded: true,
+    }
+
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/assess" },
+            200u16,
+            "{\"confidence\":\"High\",\"summary\":\"Recommend ECG\"}",
+        ))
+
+    provide {
+        std.sys.Clock.Fixed,
+        http.Client.Stub(move stub_cfg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+    } {
+        let rejected = try {
+            let _ = synthesize_with_agent(
+                pcase,
+                decision,
+                orvexa.knowledge.KnowledgeEndpoints {},
+                orvexa.knowledge.KnowledgeRetryConfig {},
+                empty_ev,
+            )?
+            false
+        } catch {
+            orvexa.knowledge.KnowledgeError.InsufficientEvidence => true,
+            other => fail other,
+        }
+        assert rejected
+
+        let .Some(cit_id) = orvexa.domain.ExternalRefId.check("PMID:123456") else {
+            std.test.fail_msg("cid")
+            return
+        }
+        let partial_ev = orvexa.knowledge.EvidenceBundle {
+            citations: [orvexa.domain.Citation { source: .PubMed, external_id: cit_id }],
+            source_mask: orvexa.domain.SOURCE_BIT_PUBMED,
+            statuses: [],
+            any_degraded: true,
+        }
+        let out = synthesize_with_agent(
+            pcase,
+            decision,
+            orvexa.knowledge.KnowledgeEndpoints {},
+            orvexa.knowledge.KnowledgeRetryConfig {},
+            partial_ev,
+        )?
+        assert out.for_clinician_review
+        assert out.confidence == .Moderate
+        assert out.agent_label == .CardiologyAgent
+        assert orvexa.domain.PhiText.expose_view(out.summary).starts_with("FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY | Cardiology agent:")
+    }
+}

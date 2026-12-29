@@ -1,1 +1,279 @@
 namespace orvexa.agents
+
+/// Non-PHI routing rationale code recorded by the triage Router.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RouteReason {
+    CriticalVitals,
+    EmergencyPresentation,
+    PaediatricAgeOrCode,
+    NeurologyCodeOrPresentation,
+    CardiologyCodeOrPresentation,
+    AdultInternalMedicineDefault,
+}
+
+/// Pure triage routing decision produced by the Router (guaranteed PHI-free).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct RoutingDecision {
+    pub specialty: orvexa.domain.Specialty,
+    pub agent_label: orvexa.domain.AgentLabel,
+    pub reason: RouteReason,
+}
+
+/// Metadata descriptor for one of Orvexa's five specialist AI agents.
+@derive(Eq, Show, std.Json)
+pub struct SpecialistProfile {
+    pub specialty: orvexa.domain.Specialty,
+    pub agent_label: orvexa.domain.AgentLabel,
+    pub display_name: str,
+}
+
+/// Returns the canonical specialist profile for `specialty`.
+/// Agent labels are strictly specialty-named (`"<Specialty> agent"`), never human doctor names.
+pub fn specialist_profile(specialty: orvexa.domain.Specialty) -> SpecialistProfile {
+    let label = orvexa.domain.Specialty.agent_label(specialty)
+    SpecialistProfile {
+        specialty,
+        agent_label: label,
+        display_name: orvexa.domain.AgentLabel.display(label).to_owned(),
+    }
+}
+
+/// Returns all five official specialist agent profiles.
+pub fn all_specialist_profiles() -> Vec<SpecialistProfile> {
+    [
+        specialist_profile(.InternalMedicine),
+        specialist_profile(.Cardiology),
+        specialist_profile(.Neurology),
+        specialist_profile(.Paediatrics),
+        specialist_profile(.EmergencyMedicine),
+    ]
+}
+
+priv fn has_critical_vitals(v: orvexa.domain.Vitals) -> bool {
+    let hr: u64 = v.heart_rate.to_u64()
+    let sys: u64 = v.systolic_bp.to_u64()
+    let spo2: u64 = v.spo2.to_u64()
+    let resp: u64 = v.resp_rate.to_u64()
+    let temp: u64 = v.temp_tenths_c.to_u64()
+
+    spo2 < 90u64
+        || sys < 85u64
+        || sys >= 200u64
+        || hr > 140u64
+        || hr < 40u64
+        || resp > 32u64
+        || resp < 8u64
+        || temp >= 400u64
+        || temp <= 345u64
+}
+
+priv fn icd_starts_with(icd_opt: Option<orvexa.domain.Icd10Code>, prefix: str) -> bool {
+    match icd_opt {
+        .Some(code) => code.as_str().starts_with(prefix),
+        .None => false,
+    }
+}
+
+priv fn text_contains_ascii_ci(hay: view str, needle_lower: str) -> bool {
+    let h_len: u64 = hay.len()
+    let n_len: u64 = needle_lower.len()
+    if n_len == 0u64 {
+        return true
+    }
+    if n_len > h_len {
+        return false
+    }
+    let limit: u64 = h_len - n_len + 1u64
+    for i in 0u64..limit {
+        let matched: bool = for j in 0u64..n_len {
+            let hb: u8 = hay.byte(i + j)
+            let nb: u8 = needle_lower.byte(j)
+            let h_low: u8 = if hb >= 'A' && hb <= 'Z' { hb + 32u8 } else { hb }
+            if h_low != nb {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_emergency_cue(pcase: orvexa.domain.PatientCase) -> bool {
+    if icd_starts_with(pcase.suspected_icd10, "R57")
+        || icd_starts_with(pcase.suspected_icd10, "T78")
+        || icd_starts_with(pcase.suspected_icd10, "S06")
+        || icd_starts_with(pcase.suspected_icd10, "R55")
+    {
+        return true
+    }
+    let cc: view str = orvexa.domain.PhiText.expose_view(pcase.chief_complaint)
+    text_contains_ascii_ci(cc, "anaphylaxis")
+        || text_contains_ascii_ci(cc, "cardiac arrest")
+        || text_contains_ascii_ci(cc, "septic shock")
+        || text_contains_ascii_ci(cc, "trauma")
+        || text_contains_ascii_ci(cc, "unresponsive")
+}
+
+priv fn has_neuro_cue(pcase: orvexa.domain.PatientCase) -> bool {
+    if icd_starts_with(pcase.suspected_icd10, "I63")
+        || icd_starts_with(pcase.suspected_icd10, "G")
+        || icd_starts_with(pcase.suspected_icd10, "R51")
+        || icd_starts_with(pcase.suspected_icd10, "R20")
+        || icd_starts_with(pcase.suspected_icd10, "R42")
+    {
+        return true
+    }
+    let cc: view str = orvexa.domain.PhiText.expose_view(pcase.chief_complaint)
+    text_contains_ascii_ci(cc, "seizure")
+        || text_contains_ascii_ci(cc, "stroke")
+        || text_contains_ascii_ci(cc, "migraine")
+        || text_contains_ascii_ci(cc, "headache")
+        || text_contains_ascii_ci(cc, "numbness")
+        || text_contains_ascii_ci(cc, "vertigo")
+}
+
+priv fn has_cardio_cue(pcase: orvexa.domain.PatientCase) -> bool {
+    if icd_starts_with(pcase.suspected_icd10, "I")
+        || icd_starts_with(pcase.suspected_icd10, "R07")
+        || icd_starts_with(pcase.suspected_icd10, "R00")
+    {
+        return true
+    }
+    let cc: view str = orvexa.domain.PhiText.expose_view(pcase.chief_complaint)
+    text_contains_ascii_ci(cc, "chest pain")
+        || text_contains_ascii_ci(cc, "palpitation")
+        || text_contains_ascii_ci(cc, "arrhythmia")
+        || text_contains_ascii_ci(cc, "angina")
+}
+
+priv fn make_routing_decision(specialty: orvexa.domain.Specialty, reason: RouteReason) -> RoutingDecision {
+    RoutingDecision {
+        specialty,
+        agent_label: orvexa.domain.Specialty.agent_label(specialty),
+        reason,
+    }
+}
+
+/// Pure clinical Router classifying `pcase` into one of the five official specialties.
+pub fn classify_case(pcase: orvexa.domain.PatientCase) -> RoutingDecision {
+    if has_critical_vitals(pcase.vitals) {
+        return make_routing_decision(.EmergencyMedicine, .CriticalVitals)
+    }
+    if has_emergency_cue(pcase) {
+        return make_routing_decision(.EmergencyMedicine, .EmergencyPresentation)
+    }
+    let age_m: u64 = pcase.age_months.to_u64()
+    if age_m < 216u64
+        || icd_starts_with(pcase.suspected_icd10, "P")
+        || icd_starts_with(pcase.suspected_icd10, "Q")
+    {
+        return make_routing_decision(.Paediatrics, .PaediatricAgeOrCode)
+    }
+    if has_neuro_cue(pcase) {
+        return make_routing_decision(.Neurology, .NeurologyCodeOrPresentation)
+    }
+    if has_cardio_cue(pcase) {
+        return make_routing_decision(.Cardiology, .CardiologyCodeOrPresentation)
+    }
+    make_routing_decision(.InternalMedicine, .AdultInternalMedicineDefault)
+}
+
+/// Picks an alternate specialist when a clinician rejects a routed assessment and requests re-routing.
+pub fn fallback_specialty_on_reject(current: orvexa.domain.Specialty) -> RoutingDecision {
+    let next = match current {
+        .InternalMedicine => orvexa.domain.Specialty.EmergencyMedicine,
+        .Cardiology => orvexa.domain.Specialty.InternalMedicine,
+        .Neurology => orvexa.domain.Specialty.InternalMedicine,
+        .Paediatrics => orvexa.domain.Specialty.InternalMedicine,
+        .EmergencyMedicine => orvexa.domain.Specialty.InternalMedicine,
+    }
+    make_routing_decision(next, .AdultInternalMedicineDefault)
+}
+
+priv fn build_agent_assessment(
+    pcase: orvexa.domain.PatientCase,
+    decision: RoutingDecision,
+    evidence: orvexa.knowledge.EvidenceBundle,
+    model_res: orvexa.knowledge.ModelSynthesisResult,
+) -> orvexa.domain.AssessmentOutput fails { orvexa.knowledge.KnowledgeError } {
+    if evidence.citations.is_empty() {
+        fail .InsufficientEvidence
+    }
+    let final_mask = orvexa.domain.SourceMask.with_bit(
+        evidence.source_mask,
+        orvexa.domain.SOURCE_BIT_MODEL,
+    )
+    let degraded_conf = orvexa.domain.ConfidenceBand.degrade_for_sources(
+        model_res.base_confidence,
+        final_mask,
+    )
+    let label_name: view str = orvexa.domain.AgentLabel.display(decision.agent_label)
+    let raw_summary: view str = orvexa.domain.PhiText.expose_view(model_res.summary)
+    let prefix = "FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY | $label_name: "
+    let combined: str = if raw_summary.starts_with("FOR CLINICIAN REVIEW") {
+        raw_summary.to_owned()
+    } else {
+        "$prefix$raw_summary"
+    }
+    let .Some(summary_phi) = orvexa.domain.PhiText.from_redacted(std.Redacted.new(combined)) else {
+        fail .InvalidModelOutput
+    }
+    orvexa.domain.AssessmentOutput {
+        case_id: pcase.case_id,
+        tenant_id: pcase.tenant_id,
+        specialty: decision.specialty,
+        agent_label: decision.agent_label,
+        confidence: degraded_conf,
+        source_mask: final_mask,
+        citations: evidence.citations.clone(),
+        summary: summary_phi,
+        for_clinician_review: true,
+    }
+}
+
+/// Runs specialist agent synthesis via `orvexa.effects.HttpCall` using retrieved `evidence`.
+/// Enforces non-empty real citations, degraded `ConfidenceBand`, and `for_clinician_review: true`.
+pub fn synthesize_with_agent(
+    pcase: orvexa.domain.PatientCase,
+    decision: RoutingDecision,
+    endpoints: orvexa.knowledge.KnowledgeEndpoints,
+    retry_cfg: orvexa.knowledge.KnowledgeRetryConfig,
+    evidence: orvexa.knowledge.EvidenceBundle,
+) -> orvexa.domain.AssessmentOutput needs { orvexa.effects.HttpCall, std.sys.Clock } fails { orvexa.knowledge.KnowledgeError } {
+    if evidence.citations.is_empty() {
+        fail .InsufficientEvidence
+    }
+    let model_res = orvexa.knowledge.query_model_endpoint(
+        endpoints,
+        retry_cfg,
+        pcase,
+        decision.specialty,
+        evidence,
+    )?
+    build_agent_assessment(pcase, decision, evidence, model_res)?
+}
+
+/// Shareable `http.Client`-backed specialist synthesis for concurrent `std.tasks.Tasks` workers.
+pub fn synthesize_with_agent_via_client(
+    pcase: orvexa.domain.PatientCase,
+    decision: RoutingDecision,
+    endpoints: orvexa.knowledge.KnowledgeEndpoints,
+    retry_cfg: orvexa.knowledge.KnowledgeRetryConfig,
+    evidence: orvexa.knowledge.EvidenceBundle,
+) -> orvexa.domain.AssessmentOutput needs { http.Client, std.sys.Clock } fails { orvexa.knowledge.KnowledgeError } {
+    if evidence.citations.is_empty() {
+        fail .InsufficientEvidence
+    }
+    let model_res = orvexa.knowledge.query_model_via_client(
+        endpoints,
+        retry_cfg,
+        pcase,
+        decision.specialty,
+        evidence,
+    )?
+    build_agent_assessment(pcase, decision, evidence, model_res)?
+}

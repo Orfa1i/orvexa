@@ -1,0 +1,153 @@
+namespace orvexa.knowledge
+
+priv fn make_test_case(icd_opt: Option<orvexa.domain.Icd10Code>) -> orvexa.domain.PatientCase needs { std.test.Asserts } {
+    let .Some(cc) = orvexa.domain.PhiText.from_redacted(std.Redacted.new("CANARY_PHI_COMPLAINT_K1")) else {
+        std.test.fail_msg("complaint")
+        return make_test_case(.None)
+    }
+    let .Some(notes) = orvexa.domain.PhiText.from_redacted(std.Redacted.new("CANARY_PHI_NOTES_K1")) else {
+        std.test.fail_msg("notes")
+        return make_test_case(.None)
+    }
+    let .Some(snomed) = orvexa.domain.SnomedCode.check("387458008") else {
+        std.test.fail_msg("snomed")
+        return make_test_case(.None)
+    }
+    orvexa.domain.PatientCase {
+        case_id: orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(101)),
+        tenant_id: orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(10)),
+        patient_id: orvexa.domain.PatientOpaqueId.new(orvexa.domain.NonZeroId(501)),
+        age_months: orvexa.domain.AgeMonths(600),
+        vitals: orvexa.domain.Vitals {
+            heart_rate: orvexa.domain.HeartRateBpm(88),
+            systolic_bp: orvexa.domain.SystolicMmHg(135),
+            diastolic_bp: orvexa.domain.DiastolicMmHg(85),
+            spo2: orvexa.domain.SpO2Pct(98),
+            resp_rate: orvexa.domain.RespRateBpm(16),
+            temp_tenths_c: orvexa.domain.TempTenthsC(370),
+        },
+        chief_complaint: cc,
+        clinical_notes: notes,
+        suspected_icd10: icd_opt.clone(),
+        current_meds: [orvexa.domain.MedicationDose {
+            rx_code: snomed,
+            dosage_mg: orvexa.domain.DosageMg(81),
+        }],
+    }
+}
+
+test "all 4 knowledge sources succeed via http.Client.Stub -> Call.FromClient -> HttpCall.Live" {
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/pubmed" },
+            200u16,
+            "{\"hits\":[{\"external_id\":\"PMID:38910214\",\"icd10\":\"I21.0\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/openfda" },
+            200u16,
+            "{\"hits\":[{\"external_id\":\"FDA:NDC-0001\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/rxnorm" },
+            200u16,
+            "{\"hits\":[{\"external_id\":\"RXNORM:1191\",\"snomed\":\"387458008\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/assess" },
+            200u16,
+            "{\"confidence\":\"High\",\"summary\":\"Evaluate troponin and 12-lead ECG\",\"icd10\":\"I21.0\"}",
+        ))
+
+    let endpoints = KnowledgeEndpoints {}
+    let retry_cfg = KnowledgeRetryConfig {}
+    let pcase = make_test_case(orvexa.domain.Icd10Code.check("I21.0"))
+
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Log.Fake,
+        http.Client.Stub(move stub_cfg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+    } {
+        let ev = retrieve_clinical_evidence(endpoints, retry_cfg, pcase, .Cardiology)
+        assert !ev.any_degraded
+        assert ev.source_mask == orvexa.domain.SourceMask(7)
+        assert ev.citations.len() == 3u64
+        assert ev.statuses.len() == 3u64
+
+        let model_res = query_model_endpoint(endpoints, retry_cfg, pcase, .Cardiology, ev)?
+        assert model_res.base_confidence == .High
+        let full_mask = orvexa.domain.SourceMask.with_bit(ev.source_mask, orvexa.domain.SOURCE_BIT_MODEL)
+        assert full_mask == orvexa.domain.SOURCE_MASK_ALL
+        assert orvexa.domain.ConfidenceBand.degrade_for_sources(model_res.base_confidence, full_mask) == .High
+        assert orvexa.effects.LogFakeCtrl.count() == 0u64
+    }
+}
+
+test "partial source failure retries with backoff and degrades ConfidenceBand without fabricating citations" {
+    let stub_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/pubmed" },
+            200u16,
+            "{\"hits\":[{\"external_id\":\"PMID:38910214\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/openfda" },
+            200u16,
+            "{\"hits\":[{\"external_id\":\"FDA:NDC-0001\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/rxnorm" },
+            503u16,
+            "{\"error\":\"upstream_unavailable\"}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/assess" },
+            200u16,
+            "{\"confidence\":\"High\",\"summary\":\"Suspected ACS with RxNorm offline\"}",
+        ))
+
+    let endpoints = KnowledgeEndpoints {}
+    let retry_cfg = KnowledgeRetryConfig { max_retries: 2u64 }
+    let pcase = make_test_case(orvexa.domain.Icd10Code.check("I21.0"))
+
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Log.Fake,
+        http.Client.Stub(move stub_cfg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+    } {
+        let ev = retrieve_clinical_evidence(endpoints, retry_cfg, pcase, .Cardiology)
+        assert ev.any_degraded
+        assert !orvexa.domain.SourceMask.has_bit(ev.source_mask, orvexa.domain.SOURCE_BIT_RXNORM)
+        assert orvexa.domain.SourceMask.has_bit(ev.source_mask, orvexa.domain.SOURCE_BIT_PUBMED)
+        assert orvexa.domain.SourceMask.has_bit(ev.source_mask, orvexa.domain.SOURCE_BIT_OPENFDA)
+        assert ev.citations.len() == 2u64
+        for cit in ev.citations {
+            assert !(cit.source is .RxNorm)
+        }
+        // RxNorm failed after 1 initial + 2 retries = 3 attempts
+        assert !ev.statuses[2u64].succeeded
+        assert ev.statuses[2u64].attempts == orvexa.domain.RetryCount(3)
+        assert http.ClientStubCtrl.request_count() == 5u64
+
+        let model_res = query_model_endpoint(endpoints, retry_cfg, pcase, .Cardiology, ev)?
+        let full_mask = orvexa.domain.SourceMask.with_bit(ev.source_mask, orvexa.domain.SOURCE_BIT_MODEL)
+        assert orvexa.domain.ConfidenceBand.degrade_for_sources(model_res.base_confidence, full_mask) == .Moderate
+
+        // Logs must be completely PHI-free
+        for entry in orvexa.effects.LogFakeCtrl.snapshot() {
+            assert !entry.message.contains("CANARY_PHI")
+        }
+    }
+}

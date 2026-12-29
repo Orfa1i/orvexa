@@ -1,0 +1,550 @@
+namespace orvexa.pipeline
+
+priv fn make_pipeline_case(
+    tid_num: u64,
+    cid_num: u64,
+    age_m: u16,
+    spo2: u8,
+    hr: u16,
+    sys: u16,
+    complaint: str,
+    icd_str: Option<str>,
+) -> orvexa.domain.PatientCase needs { std.test.Asserts } {
+    let .Some(cc) = orvexa.domain.PhiText.from_redacted(std.Redacted.new(complaint.clone())) else {
+        std.test.fail_msg("cc")
+        return make_pipeline_case(tid_num, cid_num, age_m, spo2, hr, sys, "stub", .None)
+    }
+    let .Some(notes) = orvexa.domain.PhiText.from_redacted(std.Redacted.new("CANARY_PHI_PIPELINE_SECRET_991")) else {
+        std.test.fail_msg("notes")
+        return make_pipeline_case(tid_num, cid_num, age_m, spo2, hr, sys, "stub", .None)
+    }
+    let icd_opt: Option<orvexa.domain.Icd10Code> = match icd_str {
+        .Some(raw) => orvexa.domain.Icd10Code.check(raw),
+        .None => .None,
+    }
+    let .Some(snomed) = orvexa.domain.SnomedCode.check("387458008") else {
+        std.test.fail_msg("snomed")
+        return make_pipeline_case(tid_num, cid_num, age_m, spo2, hr, sys, "stub", .None)
+    }
+    orvexa.domain.PatientCase {
+        case_id: orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(cid_num)),
+        tenant_id: orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(tid_num)),
+        patient_id: orvexa.domain.PatientOpaqueId.new(orvexa.domain.NonZeroId(8000 + cid_num)),
+        age_months: orvexa.domain.AgeMonths(age_m),
+        vitals: orvexa.domain.Vitals {
+            heart_rate: orvexa.domain.HeartRateBpm(hr),
+            systolic_bp: orvexa.domain.SystolicMmHg(sys),
+            diastolic_bp: orvexa.domain.DiastolicMmHg(75),
+            spo2: orvexa.domain.SpO2Pct(spo2),
+            resp_rate: orvexa.domain.RespRateBpm(16),
+            temp_tenths_c: orvexa.domain.TempTenthsC(370),
+        },
+        chief_complaint: cc,
+        clinical_notes: notes,
+        suspected_icd10: icd_opt,
+        current_meds: [orvexa.domain.MedicationDose {
+            rx_code: snomed,
+            dosage_mg: orvexa.domain.DosageMg(81),
+        }],
+    }
+}
+
+priv fn make_loopback_stub_cfg(rxnorm_status: u16, pubmed_status: u16) -> http.ClientStubConfig {
+    let pubmed_body = if pubmed_status == 200u16 {
+        "{\"hits\":[{\"external_id\":\"PMID:38910214\",\"icd10\":\"I21.0\"}]}"
+    } else {
+        "{\"error\":\"pubmed_unavailable\"}"
+    }
+    let rxnorm_body = if rxnorm_status == 200u16 {
+        "{\"hits\":[{\"external_id\":\"RXNORM:1191\",\"snomed\":\"387458008\"}]}"
+    } else {
+        "{\"error\":\"rxnorm_unavailable\"}"
+    }
+    http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/pubmed" },
+            pubmed_status,
+            pubmed_body,
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/openfda" },
+            200u16,
+            "{\"hits\":[{\"external_id\":\"FDA:NDC-0001\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/rxnorm" },
+            rxnorm_status,
+            rxnorm_body,
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/assess" },
+            200u16,
+            "{\"confidence\":\"High\",\"summary\":\"Structured specialty workup awaiting clinician sign-off\"}",
+        ))
+}
+
+priv layer LoopbackMedicalApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/pubmed", 1u32)?
+        b.add(http.Method.Post, "/openfda", 2u32)?
+        b.add(http.Method.Post, "/rxnorm", 3u32)?
+        b.add(http.Method.Post, "/v1/assess", 4u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        match req.route_id() {
+            1u32 => http.Response.text(200u16, "{\"hits\":[{\"external_id\":\"PMID:38910214\"}]}"),
+            2u32 => http.Response.text(200u16, "{\"hits\":[{\"external_id\":\"FDA:NDC-0001\"}]}"),
+            3u32 => http.Response.status(503u16),
+            4u32 => http.Response.text(200u16, "{\"confidence\":\"High\",\"summary\":\"Loopback decision support draft\"}"),
+            _ => http.Response.status(404u16),
+        }
+    }
+}
+
+test "Gate 6 happy path all 5 specialties + edit-and-sign + zero PHI in logs/audit/errors" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(10))
+    let clin_id = orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(77))
+    let now0 = orvexa.domain.EpochNs(1_700_000_000_000_000_000)
+    let scope = orvexa.store.TenantScope.from_auth(tid, now0)
+    let endpoints = orvexa.knowledge.KnowledgeEndpoints {}
+    let retry_cfg = orvexa.knowledge.KnowledgeRetryConfig {}
+
+    let cases: Vec<orvexa.domain.PatientCase> = [
+        make_pipeline_case(10u64, 1u64, 540u16, 98u8, 78u16, 122u16, "CANARY_PHI_CASE1 dyspepsia", .Some("K21.9")),
+        make_pipeline_case(10u64, 2u64, 620u16, 97u8, 92u16, 146u16, "CANARY_PHI_CASE2 chest pain", .Some("I21.0")),
+        make_pipeline_case(10u64, 3u64, 510u16, 99u8, 74u16, 130u16, "CANARY_PHI_CASE3 focal weakness", .Some("I63.9")),
+        make_pipeline_case(10u64, 4u64, 36u16, 99u8, 112u16, 96u16, "CANARY_PHI_CASE4 ear pain", .None),
+        make_pipeline_case(10u64, 5u64, 480u16, 85u8, 148u16, 82u16, "CANARY_PHI_CASE5 acute hypoxia", .None),
+    ]
+    let expected_agents: [orvexa.domain.AgentLabel; 5] = [
+        .InternalMedicineAgent,
+        .CardiologyAgent,
+        .NeurologyAgent,
+        .PaediatricsAgent,
+        .EmergencyMedicineAgent,
+    ]
+
+    let stub_cfg = make_loopback_stub_cfg(200u16, 200u16)
+    let book = LeaseBook.new()
+    defer LeaseBook.close(move book)
+
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Log.Fake,
+        orvexa.effects.AuditSink.Fake,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        http.Client.Stub(move stub_cfg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+    } {
+        for i in 0u64..5u64 {
+            let sig_id = orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(900u64 + i))
+            let action: ClinicianAction = if i == 1u64 {
+                let .Some(edited) = orvexa.domain.PhiText.from_redacted(
+                    std.Redacted.new("FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY | Clinician-edited Cardiology plan"),
+                ) else {
+                    std.test.fail_msg("edited")
+                    return
+                }
+                .EditAndSign { signature_id: sig_id, clinician_id: clin_id, edited_summary: edited }
+            } else {
+                .Accept { signature_id: sig_id, clinician_id: clin_id }
+            }
+            let rel = run_full_case_lifecycle(
+                scope,
+                book,
+                cases[i].clone(),
+                .Some("idem-$i"),
+                endpoints,
+                retry_cfg,
+                move action,
+            )?
+            assert rel.lifecycle.state == .Released
+            assert rel.output.agent_label == expected_agents[i]
+            assert rel.output.confidence == .High
+            assert rel.output.source_mask == orvexa.domain.SOURCE_MASK_ALL
+            assert rel.output.citations.len() == 3u64
+            assert rel.output.for_clinician_review
+            assert ReviewNotice.text(rel.review_notice) == "FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY"
+            if i == 1u64 {
+                assert rel.signature.decision == .EditedAndAccepted
+                assert orvexa.domain.PhiText.expose_view(rel.output.summary).contains("Clinician-edited Cardiology plan")
+            } else {
+                assert rel.signature.decision == .Accepted
+            }
+        }
+
+        assert LeaseBook.active_count(book) == 0u64
+        assert orvexa.store.StoreMemoryCtrl.committed_count_for_tenant(scope) == 5u64
+        assert orvexa.store.StoreMemoryCtrl.active_tx_count() == 0u64
+
+        // Verify unbroken tamper-evident audit chain across all 5 full lifecycles
+        let chain = orvexa.audit.AuditStore.list_for_tenant(tid)?
+        orvexa.audit.verify_chain(chain.view_of())?
+        assert chain.len() == 55u64
+
+        // Canary PHI grep-assertion: zero PHI in logs, audit chain, or audit sink events
+        for entry in orvexa.effects.LogFakeCtrl.snapshot() {
+            assert !entry.message.contains("CANARY_PHI")
+            assert !entry.target.contains("CANARY_PHI")
+        }
+        for rec in chain {
+            let s = "$rec"
+            let j = std.json.encode(rec)
+            assert !s.contains("CANARY_PHI")
+            assert !j.contains("CANARY_PHI")
+        }
+        for ev in orvexa.effects.AuditFakeCtrl.events() {
+            let s = "$ev"
+            assert !s.contains("CANARY_PHI")
+        }
+    }
+}
+
+test "Gate 6 reject-and-re-route + airlock bypass refusal" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(22))
+    let clin_id = orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(88))
+    let now0 = orvexa.domain.EpochNs(1_700_000_000_000_001_000)
+    let scope = orvexa.store.TenantScope.from_auth(tid, now0)
+    let pcase = make_pipeline_case(22u64, 55u64, 600u16, 98u8, 86u16, 136u16, "CANARY_PHI_REJECT chest discomfort", .Some("R07.9"))
+    let endpoints = orvexa.knowledge.KnowledgeEndpoints {}
+    let retry_cfg = orvexa.knowledge.KnowledgeRetryConfig {}
+    let stub_cfg = make_loopback_stub_cfg(200u16, 200u16)
+    let book = LeaseBook.new()
+    defer LeaseBook.close(move book)
+
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Log.Fake,
+        orvexa.effects.AuditSink.Fake,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        http.Client.Stub(move stub_cfg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+    } {
+        let env1 = run_until_review(
+            scope,
+            book,
+            pcase,
+            .Some("idem-rej-1"),
+            endpoints,
+            retry_cfg,
+        )?
+        assert env1.lifecycle.state == .InReview
+        assert env1.routing.specialty == .Cardiology
+
+        // Airlock check: releasing directly from InReview without clinician signature MUST fail
+        let bypass_blocked = try {
+            let _ = release_assessment(scope, env1.lifecycle.clone(), pcase, env1.review_notice)?
+            false
+        } catch {
+            PipelineError.DomainViolation { err: .MissingSignature } => true,
+            other => fail other,
+        }
+        assert bypass_blocked
+
+        // Clinician rejects -> Rejected -> Routed (retry_count == 1, agent cleared)
+        let lc_rerouted = apply_clinician_review(
+            scope,
+            move env1.lifecycle,
+            pcase.clone(),
+            .Reject {
+                signature_id: orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(301)),
+                clinician_id: clin_id,
+            },
+            env1.review_notice,
+        )?
+        assert lc_rerouted.state == .Routed
+        assert lc_rerouted.retry_count == orvexa.domain.RetryCount(1)
+        assert lc_rerouted.assigned_agent.is_none()
+
+        // Re-route to alternate specialty agent (`Internal Medicine agent`), re-synthesize, accept & release
+        let alt_decision = orvexa.agents.fallback_specialty_on_reject(env1.routing.specialty)
+        assert alt_decision.specialty == .InternalMedicine
+        let (lc_reassigned, lease2) = assign_specialist_agent(scope, book, move lc_rerouted, alt_decision)?
+        let env2 = retrieve_synthesize_to_review(
+            scope,
+            book,
+            move lease2,
+            move lc_reassigned,
+            pcase,
+            alt_decision,
+            endpoints,
+            retry_cfg,
+        )?
+        let lc_signed = apply_clinician_review(
+            scope,
+            move env2.lifecycle,
+            pcase.clone(),
+            .Accept {
+                signature_id: orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(302)),
+                clinician_id: clin_id,
+            },
+            env2.review_notice,
+        )?
+        let rel = release_assessment(scope, move lc_signed, pcase, env2.review_notice)?
+        assert rel.lifecycle.state == .Released
+        assert rel.output.agent_label == .InternalMedicineAgent
+        assert rel.lifecycle.retry_count == orvexa.domain.RetryCount(1)
+
+        let chain = orvexa.audit.AuditStore.list_for_tenant(tid)?
+        orvexa.audit.verify_chain(chain.view_of())?
+        assert LeaseBook.active_count(book) == 0u64
+    }
+}
+
+test "Gate 6 partial failure via http.Call.Loopback degrades ConfidenceBand & records SourceMask without fabricating citations" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(33))
+    let clin_id = orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(99))
+    let now0 = orvexa.domain.EpochNs(1_700_000_000_000_002_000)
+    let scope = orvexa.store.TenantScope.from_auth(tid, now0)
+    let pcase = make_pipeline_case(33u64, 12u64, 540u16, 98u8, 84u16, 130u16, "CANARY_PHI_LOOPBACK chest pain", .Some("I10"))
+    let endpoints = orvexa.knowledge.KnowledgeEndpoints {}
+    let retry_cfg = orvexa.knowledge.KnowledgeRetryConfig { max_retries: 1u64 }
+    let book = LeaseBook.new()
+    defer LeaseBook.close(move book)
+
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Log.Fake,
+        orvexa.effects.AuditSink.Fake,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        LoopbackMedicalApp,
+        http.Call.Loopback,
+        orvexa.effects.HttpCall.Live,
+    } {
+        let env = run_until_review(
+            scope,
+            book,
+            pcase,
+            .Some("idem-loopback-1"),
+            endpoints,
+            retry_cfg,
+        )?
+        assert env.lifecycle.state == .InReview
+        let .Some(out) = env.lifecycle.assessment.clone() else {
+            std.test.fail_msg("assessment")
+            return
+        }
+        // RxNorm returned 503 on LoopbackMedicalApp -> SourceMask omits RxNorm bit (4), ConfidenceBand degrades High -> Moderate
+        assert !orvexa.domain.SourceMask.has_bit(out.source_mask, orvexa.domain.SOURCE_BIT_RXNORM)
+        assert orvexa.domain.SourceMask.has_bit(out.source_mask, orvexa.domain.SOURCE_BIT_PUBMED)
+        assert orvexa.domain.SourceMask.has_bit(out.source_mask, orvexa.domain.SOURCE_BIT_OPENFDA)
+        assert orvexa.domain.SourceMask.has_bit(out.source_mask, orvexa.domain.SOURCE_BIT_MODEL)
+        assert out.confidence == .Moderate
+        assert out.citations.len() == 2u64
+        for cit in out.citations {
+            assert !(cit.source is .RxNorm)
+        }
+
+        let signed = apply_clinician_review(
+            scope,
+            move env.lifecycle,
+            pcase.clone(),
+            .Accept {
+                signature_id: orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(401)),
+                clinician_id: clin_id,
+            },
+            env.review_notice,
+        )?
+        let rel = release_assessment(scope, move signed, pcase, env.review_notice)?
+        assert rel.lifecycle.state == .Released
+
+        let chain = orvexa.audit.AuditStore.list_for_tenant(tid)?
+        orvexa.audit.verify_chain(chain.view_of())?
+        for entry in orvexa.effects.LogFakeCtrl.snapshot() {
+            assert !entry.message.contains("CANARY_PHI")
+        }
+    }
+}
+
+test "Gate 6 concurrency: Tasks.Deterministic multi-case pipeline is reproducible and never double-assigns an agent" {
+    let endpoints = orvexa.knowledge.KnowledgeEndpoints {}
+    let retry_cfg = orvexa.knowledge.KnowledgeRetryConfig { max_retries: 0u64 }
+
+    let batch1: Vec<orvexa.domain.PatientCase> = [
+        make_pipeline_case(100u64, 1u64, 540u16, 98u8, 76u16, 120u16, "CANARY_PHI_CONC1 dyspepsia", .Some("K21.9")),
+        make_pipeline_case(100u64, 2u64, 620u16, 97u8, 92u16, 148u16, "CANARY_PHI_CONC2 chest pain", .Some("I21.0")),
+        make_pipeline_case(101u64, 3u64, 500u16, 99u8, 72u16, 130u16, "CANARY_PHI_CONC3 headache", .Some("G43.9")),
+        make_pipeline_case(101u64, 4u64, 42u16, 99u8, 110u16, 98u16, "CANARY_PHI_CONC4 fever", .None),
+        make_pipeline_case(102u64, 5u64, 480u16, 84u8, 145u16, 82u16, "CANARY_PHI_CONC5 hypoxia", .None),
+    ]
+    let batch2 = batch1.clone()
+
+    let stub1 = make_loopback_stub_cfg(200u16, 200u16)
+    let res1 = provide {
+        std.tasks.Tasks.Deterministic,
+        std.sys.Clock.Fixed,
+        std.Log.Null,
+        http.Client.Stub(move stub1),
+    } {
+        run_concurrent_cases(move batch1, endpoints, retry_cfg, true)
+    }
+
+    let stub2 = make_loopback_stub_cfg(503u16, 200u16)
+    let res2 = provide {
+        std.tasks.Tasks.Deterministic,
+        std.sys.Clock.Fixed,
+        std.Log.Null,
+        http.Client.Stub(move stub2),
+    } {
+        run_concurrent_cases(move batch2, endpoints, retry_cfg, true)
+    }
+
+    assert res1.len() == 5u64
+    assert res2.len() == 5u64
+    for i in 0u64..5u64 {
+        let .Ok(o1) = res1[i].clone() else {
+            std.test.fail_msg("o1")
+            return
+        }
+        let .Ok(o2) = res2[i].clone() else {
+            std.test.fail_msg("o2")
+            return
+        }
+        assert o1.leased_ok && o2.leased_ok
+        assert o1.agent_label == o2.agent_label
+        assert o1.confidence == .High
+        assert o2.confidence == .Moderate
+        assert o1.source_mask == orvexa.domain.SOURCE_MASK_ALL
+        assert !orvexa.domain.SourceMask.has_bit(o2.source_mask, orvexa.domain.SOURCE_BIT_RXNORM)
+    }
+
+    // Duplicate-case race: two concurrent fibers racing on the exact same (tenant_id, case_id)
+    // NEVER double-assign an agent. Also verify explicit double-acquire refusal while a lease is live.
+    let dup_case_a = make_pipeline_case(200u64, 999u64, 600u16, 98u8, 88u16, 134u16, "CANARY_PHI_DUP chest pain", .Some("I21.0"))
+    let dup_case_b = dup_case_a.clone()
+    let stub_dup = make_loopback_stub_cfg(200u16, 200u16)
+    let dup_results = provide {
+        std.tasks.Tasks.Deterministic,
+        std.sys.Clock.Fixed,
+        std.Log.Null,
+        http.Client.Stub(move stub_dup),
+    } {
+        run_concurrent_cases([dup_case_a.clone(), dup_case_b], endpoints, retry_cfg, true)
+    }
+    assert dup_results.len() == 2u64
+    let ok_count: u64 = 0u64
+    let already_leased_count: u64 = 0u64
+    for r in dup_results {
+        match r {
+            .Ok(_) => ok_count += 1u64,
+            .Err(.CaseAlreadyLeased) => already_leased_count += 1u64,
+            .Err(_) => (),
+        }
+    }
+    assert ok_count >= 1u64
+    assert ok_count + already_leased_count == 2u64
+
+    // Explicit concurrent-hold check (true in both VM and native): while `lease1` is live,
+    // a second `acquire_agent_lease` on the same `(tenant_id, case_id)` fails `CaseAlreadyLeased`.
+    let race_book = LeaseBook.new()
+    defer LeaseBook.close(move race_book)
+    {
+        let lease1 = acquire_agent_lease(
+            race_book,
+            dup_case_a.tenant_id,
+            dup_case_a.case_id,
+            .CardiologyAgent,
+            orvexa.domain.EpochNs(1),
+        )?
+        defer AgentLease.release(move lease1, race_book)
+        let double_blocked = try {
+            let lease2 = acquire_agent_lease(
+                race_book,
+                dup_case_a.tenant_id,
+                dup_case_a.case_id,
+                .InternalMedicineAgent,
+                orvexa.domain.EpochNs(2),
+            )?
+            AgentLease.release(move lease2, race_book)
+            false
+        } catch {
+            PipelineError.CaseAlreadyLeased => true,
+            other => fail other,
+        }
+        assert double_blocked
+        assert LeaseBook.active_count(race_book) == 1u64
+    }
+    assert LeaseBook.active_count(race_book) == 0u64
+}
+
+test "Gate 6 total knowledge failure transitions to Failed without fabricating citations and supports retry_failed_case" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(44))
+    let now0 = orvexa.domain.EpochNs(1_700_000_000_000_003_000)
+    let scope = orvexa.store.TenantScope.from_auth(tid, now0)
+    let pcase = make_pipeline_case(44u64, 77u64, 540u16, 98u8, 84u16, 128u16, "CANARY_PHI_FAIL_ALL chest pain", .Some("I21.0"))
+    let endpoints = orvexa.knowledge.KnowledgeEndpoints {}
+    let retry_cfg = orvexa.knowledge.KnowledgeRetryConfig { max_retries: 0u64 }
+
+    let all_down_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/pubmed" }, 503u16, "down"))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/openfda" }, 503u16, "down"))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/rxnorm" }, 503u16, "down"))
+        .with_route(http.StubRoute.text(.Post, .Exact { path: "/v1/assess" }, 200u16, "{\"confidence\":\"High\",\"summary\":\"x\"}"))
+
+    let book = LeaseBook.new()
+    defer LeaseBook.close(move book)
+
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Log.Fake,
+        orvexa.effects.AuditSink.Fake,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        http.Client.Stub(move all_down_cfg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+    } {
+        let failed_insufficient = try {
+            let _ = run_until_review(
+                scope,
+                book,
+                pcase,
+                .Some("idem-fail-all"),
+                endpoints,
+                retry_cfg,
+            )?
+            false
+        } catch {
+            PipelineError.KnowledgeFailure { err: .InsufficientEvidence } => true,
+            other => fail other,
+        }
+        assert failed_insufficient
+        assert LeaseBook.active_count(book) == 0u64
+
+        let .Some(stored) = orvexa.store.load_case_once(scope, pcase.case_id)? else {
+            std.test.fail_msg("expected stored failed case")
+            return
+        }
+        assert stored.lifecycle.state == .Failed
+        assert stored.lifecycle.assessment.is_none()
+
+        let retried = retry_failed_case(scope, stored.lifecycle)?
+        assert retried.state == .Intake
+        assert retried.retry_count == orvexa.domain.RetryCount(1)
+        assert retried.assigned_agent.is_none()
+
+        let chain = orvexa.audit.AuditStore.list_for_tenant(tid)?
+        orvexa.audit.verify_chain(chain.view_of())?
+        for rec in chain {
+            let s = "$rec"
+            assert !s.contains("CANARY_PHI")
+        }
+    }
+}

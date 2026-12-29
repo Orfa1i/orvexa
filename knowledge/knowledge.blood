@@ -1,1 +1,577 @@
 namespace orvexa.knowledge
+
+/// Structured, PHI-free error returned by external medical knowledge and model adapters.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum KnowledgeError {
+    HttpStatus { source: orvexa.domain.KnowledgeSource, status: u16 },
+    Transport { source: orvexa.domain.KnowledgeSource },
+    Decode { source: orvexa.domain.KnowledgeSource },
+    InvalidCitation { source: orvexa.domain.KnowledgeSource },
+    InvalidModelOutput,
+    ModelUnavailable,
+    InsufficientEvidence,
+    InvalidSchedule,
+}
+
+/// Configured endpoints for external knowledge sources and model inference.
+@derive(Eq, Show, std.Json)
+pub struct KnowledgeEndpoints {
+    pub pubmed_url: str = "http://127.0.0.1:9001/pubmed",
+    pub openfda_url: str = "http://127.0.0.1:9002/openfda",
+    pub rxnorm_url: str = "http://127.0.0.1:9003/rxnorm",
+    pub model_url: str = "http://127.0.0.1:9000/v1/assess",
+}
+
+/// Builds `KnowledgeEndpoints` from `orvexa.effects.Env` with loopback defaults.
+pub fn KnowledgeEndpoints.from_env() -> KnowledgeEndpoints needs { orvexa.effects.Env } {
+    KnowledgeEndpoints {
+        pubmed_url: orvexa.effects.Env.get_or_default("ORVEXA_PUBMED_URL", "http://127.0.0.1:9001/pubmed"),
+        openfda_url: orvexa.effects.Env.get_or_default("ORVEXA_OPENFDA_URL", "http://127.0.0.1:9002/openfda"),
+        rxnorm_url: orvexa.effects.Env.get_or_default("ORVEXA_RXNORM_URL", "http://127.0.0.1:9003/rxnorm"),
+        model_url: orvexa.effects.Env.get_or_default("ORVEXA_MODEL_URL", "http://127.0.0.1:9000/v1/assess"),
+    }
+}
+
+/// Retry, exponential backoff, jitter, and elapsed-timeout parameters powered by `pkg/schedule`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct KnowledgeRetryConfig {
+    pub base_backoff_ns: u64 = 5_000_000u64,
+    pub max_backoff_ns: u64 = 200_000_000u64,
+    pub max_retries: u64 = 2u64,
+    pub timeout_ns: u64 = 2_000_000_000u64,
+    pub seed: u64 = 71u64,
+}
+
+/// Builds the `schedule.Schedule` enforcing exponential backoff, equal jitter, cap, retry limit,
+/// and proactive `max_elapsed` timeout.
+pub fn KnowledgeRetryConfig.build_schedule(cfg: KnowledgeRetryConfig) -> schedule.Schedule fails { KnowledgeError } {
+    try {
+        schedule.exponential(cfg.base_backoff_ns)
+            .jittered(.Equal)?
+            .capped(cfg.max_backoff_ns)?
+            .with_recurs(cfg.max_retries)?
+            .max_elapsed(cfg.timeout_ns)?
+    } catch {
+        _err => fail .InvalidSchedule,
+    }
+}
+
+/// Per-source retrieval status recorded for auditability and confidence degradation.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct SourceAttemptStatus {
+    pub source: orvexa.domain.KnowledgeSource,
+    pub succeeded: bool,
+    pub attempts: orvexa.domain.RetryCount,
+    pub citations_count: u8,
+}
+
+/// Aggregated external knowledge evidence retrieved before synthesis.
+@derive(Eq, Show, std.Json)
+pub struct EvidenceBundle {
+    pub citations: Vec<orvexa.domain.Citation>,
+    pub source_mask: orvexa.domain.SourceMask,
+    pub statuses: Vec<SourceAttemptStatus>,
+    pub any_degraded: bool,
+}
+
+/// Model inference result containing `ConfidenceBand` and redacted `PhiText` summary.
+/// Intentionally does NOT derive `Show` because it contains `PhiText`.
+@derive(Eq)
+pub struct ModelSynthesisResult {
+    pub base_confidence: orvexa.domain.ConfidenceBand,
+    pub summary: orvexa.domain.PhiText,
+    pub suggested_icd10: Option<orvexa.domain.Icd10Code> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// JSON Wire Payloads (PHI-free for external knowledge; non-Show for model I/O)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+priv struct KnowledgeQueryPayload {
+    specialty: orvexa.domain.Specialty,
+    icd10: Option<str> = .None,
+    snomed: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct KnowledgeHitJson {
+    external_id: str,
+    icd10: Option<str> = .None,
+    snomed: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct KnowledgeResponseJson {
+    hits: Vec<KnowledgeHitJson> = [],
+}
+
+@derive(Eq, std.Json)
+priv struct ModelInferRequestJson {
+    case_id: u64,
+    specialty: orvexa.domain.Specialty,
+    agent_label: orvexa.domain.AgentLabel,
+    age_months: u16,
+    vitals: orvexa.domain.Vitals,
+    chief_complaint: str,
+    clinical_notes: str,
+    source_mask: u8,
+    citation_ids: Vec<str>,
+}
+
+@derive(Eq, std.Json)
+priv struct ModelInferResponseJson {
+    confidence: str,
+    summary: str,
+    icd10: Option<str> = .None,
+}
+
+priv fn is_retryable_error(err: KnowledgeError) -> bool {
+    match err {
+        .HttpStatus { status, .. } => status == 429u16 || status >= 500u16,
+        .Transport { .. } => true,
+        .Decode { .. }
+        | .InvalidCitation { .. }
+        | .InvalidModelOutput
+        | .ModelUnavailable
+        | .InsufficientEvidence
+        | .InvalidSchedule => false,
+    }
+}
+
+priv fn build_knowledge_request_body(
+    specialty: orvexa.domain.Specialty,
+    icd10: Option<orvexa.domain.Icd10Code>,
+    snomed: Option<orvexa.domain.SnomedCode>,
+) -> str {
+    let icd_opt: Option<str> = match icd10 {
+        .Some(c) => .Some(c.as_str().to_owned()),
+        .None => .None,
+    }
+    let sno_opt: Option<str> = match snomed {
+        .Some(s) => .Some(s.as_str().to_owned()),
+        .None => .None,
+    }
+    std.json.encode(KnowledgeQueryPayload {
+        specialty,
+        icd10: icd_opt,
+        snomed: sno_opt,
+    })
+}
+
+priv fn parse_knowledge_hits(
+    source: orvexa.domain.KnowledgeSource,
+    body: str,
+) -> Vec<orvexa.domain.Citation> fails { KnowledgeError } {
+    let decoded: KnowledgeResponseJson = try {
+        std.json.decode<KnowledgeResponseJson>(body)?
+    } catch {
+        _err => fail .Decode { source },
+    }
+    if decoded.hits.is_empty() {
+        fail .InvalidCitation { source }
+    }
+    let out: Vec<orvexa.domain.Citation> = []
+    for hit in decoded.hits {
+        let .Some(ext_id) = orvexa.domain.ExternalRefId.check(hit.external_id) else {
+            fail .InvalidCitation { source }
+        }
+        let icd_opt: Option<orvexa.domain.Icd10Code> = match hit.icd10 {
+            .Some(raw) => match orvexa.domain.Icd10Code.check(raw) {
+                .Some(c) => .Some(c),
+                .None => fail .InvalidCitation { source },
+            },
+            .None => .None,
+        }
+        let sno_opt: Option<orvexa.domain.SnomedCode> = match hit.snomed {
+            .Some(raw) => match orvexa.domain.SnomedCode.check(raw) {
+                .Some(s) => .Some(s),
+                .None => fail .InvalidCitation { source },
+            },
+            .None => .None,
+        }
+        out.push(orvexa.domain.Citation {
+            source,
+            external_id: ext_id,
+            icd10: icd_opt,
+            snomed: sno_opt,
+        })
+    }
+    out
+}
+
+priv fn parse_confidence_band(raw: str) -> orvexa.domain.ConfidenceBand fails { KnowledgeError } {
+    if raw == "High" { return .High }
+    if raw == "Moderate" { return .Moderate }
+    if raw == "Low" { return .Low }
+    if raw == "Insufficient" { return .Insufficient }
+    fail .InvalidModelOutput
+}
+
+priv fn build_model_request_body(
+    pcase: orvexa.domain.PatientCase,
+    specialty: orvexa.domain.Specialty,
+    evidence: EvidenceBundle,
+) -> str {
+    let citation_ids: Vec<str> = []
+    for c in evidence.citations {
+        citation_ids.push(c.external_id.as_str().to_owned())
+    }
+    let cid_u64: u64 = pcase.case_id.id()
+    let age_u16: u16 = pcase.age_months
+    let mask_u8: u8 = evidence.source_mask
+    std.json.encode(ModelInferRequestJson {
+        case_id: cid_u64,
+        specialty,
+        agent_label: orvexa.domain.Specialty.agent_label(specialty),
+        age_months: age_u16,
+        vitals: pcase.vitals,
+        chief_complaint: orvexa.domain.PhiText.expose_view(pcase.chief_complaint).to_owned(),
+        clinical_notes: orvexa.domain.PhiText.expose_view(pcase.clinical_notes).to_owned(),
+        source_mask: mask_u8,
+        citation_ids,
+    })
+}
+
+priv fn parse_model_response(body: str) -> ModelSynthesisResult fails { KnowledgeError } {
+    let decoded: ModelInferResponseJson = try {
+        std.json.decode<ModelInferResponseJson>(body)?
+    } catch {
+        _err => fail .InvalidModelOutput,
+    }
+    let base_confidence = parse_confidence_band(decoded.confidence)?
+    let .Some(summary) = orvexa.domain.PhiText.from_redacted(std.Redacted.new(decoded.summary)) else {
+        fail .InvalidModelOutput
+    }
+    let suggested_icd10: Option<orvexa.domain.Icd10Code> = match decoded.icd10 {
+        .Some(raw) => orvexa.domain.Icd10Code.check(raw),
+        .None => .None,
+    }
+    ModelSynthesisResult {
+        base_confidence,
+        summary,
+        suggested_icd10,
+    }
+}
+
+priv fn map_effect_http_err(
+    source: orvexa.domain.KnowledgeSource,
+    err: orvexa.effects.EffectError,
+) -> KnowledgeError {
+    match err {
+        .HttpFailed { status } => .HttpStatus { source, status },
+        _ => .Transport { source },
+    }
+}
+
+priv fn post_json_with_retry_http_call(
+    source: orvexa.domain.KnowledgeSource,
+    url: str,
+    body: str,
+    retry_cfg: KnowledgeRetryConfig,
+) -> (str, u64) needs { orvexa.effects.HttpCall, std.sys.Clock } fails { KnowledgeError } {
+    let sched = retry_cfg.build_schedule()?
+    let attempts_count: u64 = 0u64
+    let res: Result<str, KnowledgeError> = schedule.retry_with<str, KnowledgeError>(
+        sched,
+        retry_cfg.seed,
+        |attempt| {
+            attempts_count = attempt + 1u64
+            let resp = match (try orvexa.effects.HttpCall.send(orvexa.effects.HttpRequestSpec {
+                method: .Post,
+                url: url.clone(),
+                body: body.clone(),
+            })) {
+                .Ok(r) => r,
+                .Err(eff_err) => return Result<str, KnowledgeError>.Err(map_effect_http_err(source, eff_err)),
+            }
+            if resp.status >= 200u16 && resp.status < 300u16 {
+                Result<str, KnowledgeError>.Ok(resp.body)
+            } else {
+                Result<str, KnowledgeError>.Err(KnowledgeError.HttpStatus { source, status: resp.status })
+            }
+        },
+        |err| is_retryable_error(err),
+        |_err| .None,
+    )
+    match move res {
+        .Ok(resp_body) => (resp_body, attempts_count),
+        .Err(err) => fail err,
+    }
+}
+
+priv fn exec_client_post_once(
+    source: orvexa.domain.KnowledgeSource,
+    url: str,
+    body: str,
+) -> Result<str, KnowledgeError> needs { http.Client } {
+    try {
+        let req = http.ClientRequest.post(url).with_json_body(body)
+        let resp = http.Client.execute(req)?
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            return .Err(.HttpStatus { source, status: resp.status })
+        }
+        let txt = resp.text()?
+        .Ok(txt)
+    } catch {
+        http.ClientError.Response { status, .. } => .Err(.HttpStatus { source, status }),
+        http.ClientError.Request { .. } => .Err(.Transport { source }),
+    }
+}
+
+priv fn post_json_with_retry_client(
+    source: orvexa.domain.KnowledgeSource,
+    url: str,
+    body: str,
+    retry_cfg: KnowledgeRetryConfig,
+) -> (str, u64) needs { http.Client, std.sys.Clock } fails { KnowledgeError } {
+    let sched = retry_cfg.build_schedule()?
+    let attempts_count: u64 = 0u64
+    let res: Result<str, KnowledgeError> = schedule.retry_with<str, KnowledgeError>(
+        sched,
+        retry_cfg.seed,
+        |attempt| {
+            attempts_count = attempt + 1u64
+            exec_client_post_once(source, url.clone(), body.clone())
+        },
+        |err| is_retryable_error(err),
+        |_err| .None,
+    )
+    match move res {
+        .Ok(resp_body) => (resp_body, attempts_count),
+        .Err(err) => fail err,
+    }
+}
+
+priv fn primary_med_snomed(pcase: orvexa.domain.PatientCase) -> Option<orvexa.domain.SnomedCode> {
+    if pcase.current_meds.is_empty() {
+        return .None
+    }
+    .Some(pcase.current_meds[0u64].rx_code.clone())
+}
+
+priv fn url_for_source(endpoints: KnowledgeEndpoints, source: orvexa.domain.KnowledgeSource) -> str {
+    match source {
+        .PubMed => endpoints.pubmed_url.clone(),
+        .OpenFda => endpoints.openfda_url.clone(),
+        .RxNorm => endpoints.rxnorm_url.clone(),
+        .ModelEndpoint => endpoints.model_url.clone(),
+    }
+}
+
+priv fn clamp_attempts_retry_count(attempts: u64) -> orvexa.domain.RetryCount {
+    if attempts <= 5u64 {
+        orvexa.domain.RetryCount.check(attempts.to_u8()) ?? orvexa.domain.RetryCount(1)
+    } else {
+        orvexa.domain.RetryCount(5)
+    }
+}
+
+priv fn clamp_citations_u8(n: u64) -> u8 {
+    if n > 255u64 { 255u8 } else { n.to_u8() }
+}
+
+priv fn log_source_degraded_msg(source: orvexa.domain.KnowledgeSource) -> view str {
+    match source {
+        .PubMed => "knowledge_source_degraded_pubmed",
+        .OpenFda => "knowledge_source_degraded_openfda",
+        .RxNorm => "knowledge_source_degraded_rxnorm",
+        .ModelEndpoint => "knowledge_source_degraded_model",
+    }
+}
+
+/// Queries a single external medical reference source (`PubMed`, `OpenFda`, or `RxNorm`)
+/// via `orvexa.effects.HttpCall` with `pkg/schedule` retries, backoff, and jitter.
+pub fn query_knowledge_source(
+    source: orvexa.domain.KnowledgeSource,
+    endpoints: KnowledgeEndpoints,
+    retry_cfg: KnowledgeRetryConfig,
+    specialty: orvexa.domain.Specialty,
+    icd10: Option<orvexa.domain.Icd10Code>,
+    snomed: Option<orvexa.domain.SnomedCode>,
+) -> (Vec<orvexa.domain.Citation>, orvexa.domain.RetryCount) needs { orvexa.effects.HttpCall, std.sys.Clock } fails { KnowledgeError } {
+    let url = url_for_source(endpoints, source)
+    let req_body = build_knowledge_request_body(specialty, icd10, snomed)
+    let (resp_body, attempts) = post_json_with_retry_http_call(source, url, req_body, retry_cfg)?
+    let hits = parse_knowledge_hits(source, resp_body)?
+    (hits, clamp_attempts_retry_count(attempts))
+}
+
+/// Retrieves clinical evidence from PubMed, openFDA, and RxNorm via `orvexa.effects.HttpCall`.
+///
+/// CRITICAL CLINICAL RULE: Partial failure (e.g. RxNorm or PubMed 5xx/unreachable) NEVER fails
+/// silently and NEVER fabricates citations; it omits the failed source's bit from `source_mask`
+/// and marks `any_degraded = true` so `ConfidenceBand.degrade_for_sources` degrades confidence.
+pub fn retrieve_clinical_evidence(
+    endpoints: KnowledgeEndpoints,
+    retry_cfg: KnowledgeRetryConfig,
+    pcase: orvexa.domain.PatientCase,
+    specialty: orvexa.domain.Specialty,
+) -> EvidenceBundle needs { orvexa.effects.HttpCall, orvexa.effects.Log, std.sys.Clock } {
+    let sources: [orvexa.domain.KnowledgeSource; 3] = [.PubMed, .OpenFda, .RxNorm]
+    let snomed_opt = primary_med_snomed(pcase)
+    let none_icd: Option<orvexa.domain.Icd10Code> = .None
+    let none_sno: Option<orvexa.domain.SnomedCode> = .None
+    let all_citations: Vec<orvexa.domain.Citation> = []
+    let statuses: Vec<SourceAttemptStatus> = []
+    let mask = orvexa.domain.SOURCE_MASK_NONE
+    let any_degraded: bool = false
+
+    for i in 0u64..3u64 {
+        let src = sources[i]
+        let outcome: Result<(Vec<orvexa.domain.Citation>, orvexa.domain.RetryCount), KnowledgeError> = try {
+            if src is .RxNorm {
+                query_knowledge_source(src, endpoints, retry_cfg, specialty, none_icd, snomed_opt)?
+            } else {
+                query_knowledge_source(src, endpoints, retry_cfg, specialty, pcase.suspected_icd10, none_sno)?
+            }
+        }
+        match move outcome {
+            .Ok((cits, attempts)) => {
+                mask = orvexa.domain.SourceMask.with_bit(mask, orvexa.domain.KnowledgeSource.bit(src))
+                let cnt = clamp_citations_u8(cits.len())
+                for c in move cits {
+                    all_citations.push(move c)
+                }
+                statuses.push(SourceAttemptStatus {
+                    source: src,
+                    succeeded: true,
+                    attempts,
+                    citations_count: cnt,
+                })
+            },
+            .Err(_err) => {
+                any_degraded = true
+                orvexa.effects.Log.warn_event(
+                    "orvexa.knowledge",
+                    pcase.tenant_id,
+                    pcase.case_id,
+                    log_source_degraded_msg(src).to_owned(),
+                )
+                statuses.push(SourceAttemptStatus {
+                    source: src,
+                    succeeded: false,
+                    attempts: clamp_attempts_retry_count(retry_cfg.max_retries + 1u64),
+                    citations_count: 0u8,
+                })
+            },
+        }
+    }
+
+    EvidenceBundle {
+        citations: all_citations,
+        source_mask: mask,
+        statuses,
+        any_degraded,
+    }
+}
+
+/// Calls the external clinical model inference endpoint via `orvexa.effects.HttpCall` + `pkg/schedule`.
+pub fn query_model_endpoint(
+    endpoints: KnowledgeEndpoints,
+    retry_cfg: KnowledgeRetryConfig,
+    pcase: orvexa.domain.PatientCase,
+    specialty: orvexa.domain.Specialty,
+    evidence: EvidenceBundle,
+) -> ModelSynthesisResult needs { orvexa.effects.HttpCall, std.sys.Clock } fails { KnowledgeError } {
+    let req_body = build_model_request_body(pcase, specialty, evidence)
+    let outcome: Result<(str, u64), KnowledgeError> = try {
+        post_json_with_retry_http_call(.ModelEndpoint, endpoints.model_url, req_body, retry_cfg)?
+    }
+    match move outcome {
+        .Ok((resp_body, _attempts)) => parse_model_response(resp_body)?,
+        .Err(.Decode { .. }) | .Err(.InvalidCitation { .. }) | .Err(.InvalidModelOutput) => fail .InvalidModelOutput,
+        .Err(_) => fail .ModelUnavailable,
+    }
+}
+
+/// Shareable `http.Client`-backed evidence retrieval for concurrent `std.tasks.Tasks` workers.
+pub fn retrieve_clinical_evidence_via_client(
+    endpoints: KnowledgeEndpoints,
+    retry_cfg: KnowledgeRetryConfig,
+    pcase: orvexa.domain.PatientCase,
+    specialty: orvexa.domain.Specialty,
+) -> EvidenceBundle needs { http.Client, std.sys.Clock, std.Log } {
+    let sources: [orvexa.domain.KnowledgeSource; 3] = [.PubMed, .OpenFda, .RxNorm]
+    let snomed_opt = primary_med_snomed(pcase)
+    let none_icd: Option<orvexa.domain.Icd10Code> = .None
+    let none_sno: Option<orvexa.domain.SnomedCode> = .None
+    let all_citations: Vec<orvexa.domain.Citation> = []
+    let statuses: Vec<SourceAttemptStatus> = []
+    let mask = orvexa.domain.SOURCE_MASK_NONE
+    let any_degraded: bool = false
+
+    let tid_u64: u64 = pcase.tenant_id.id()
+    let cid_u64: u64 = pcase.case_id.id()
+
+    for i in 0u64..3u64 {
+        let src = sources[i]
+        let url = url_for_source(endpoints, src)
+        let req_body = if src is .RxNorm {
+            build_knowledge_request_body(specialty, none_icd, snomed_opt)
+        } else {
+            build_knowledge_request_body(specialty, pcase.suspected_icd10, none_sno)
+        }
+
+        let outcome: Result<(Vec<orvexa.domain.Citation>, u64), KnowledgeError> = try {
+            let (resp_body, attempts) = post_json_with_retry_client(src, url, req_body, retry_cfg)?
+            let hits = parse_knowledge_hits(src, resp_body)?
+            (hits, attempts)
+        }
+        match move outcome {
+            .Ok((cits, attempts)) => {
+                mask = orvexa.domain.SourceMask.with_bit(mask, orvexa.domain.KnowledgeSource.bit(src))
+                let cnt = clamp_citations_u8(cits.len())
+                for c in move cits {
+                    all_citations.push(move c)
+                }
+                statuses.push(SourceAttemptStatus {
+                    source: src,
+                    succeeded: true,
+                    attempts: clamp_attempts_retry_count(attempts),
+                    citations_count: cnt,
+                })
+            },
+            .Err(_err) => {
+                any_degraded = true
+                let fields: [std.log.Field; 2] = [
+                    std.log.Field.Uint("tenant_id", tid_u64),
+                    std.log.Field.Uint("case_id", cid_u64),
+                ]
+                std.Log.log(.Warn, "orvexa.knowledge", log_source_degraded_msg(src).to_owned(), fields)
+                statuses.push(SourceAttemptStatus {
+                    source: src,
+                    succeeded: false,
+                    attempts: clamp_attempts_retry_count(retry_cfg.max_retries + 1u64),
+                    citations_count: 0u8,
+                })
+            },
+        }
+    }
+
+    EvidenceBundle {
+        citations: all_citations,
+        source_mask: mask,
+        statuses,
+        any_degraded,
+    }
+}
+
+/// Shareable `http.Client`-backed model inference call for concurrent `std.tasks.Tasks` workers.
+pub fn query_model_via_client(
+    endpoints: KnowledgeEndpoints,
+    retry_cfg: KnowledgeRetryConfig,
+    pcase: orvexa.domain.PatientCase,
+    specialty: orvexa.domain.Specialty,
+    evidence: EvidenceBundle,
+) -> ModelSynthesisResult needs { http.Client, std.sys.Clock } fails { KnowledgeError } {
+    let req_body = build_model_request_body(pcase, specialty, evidence)
+    let outcome: Result<(str, u64), KnowledgeError> = try {
+        post_json_with_retry_client(.ModelEndpoint, endpoints.model_url, req_body, retry_cfg)?
+    }
+    match move outcome {
+        .Ok((resp_body, _attempts)) => parse_model_response(resp_body)?,
+        .Err(.Decode { .. }) | .Err(.InvalidCitation { .. }) | .Err(.InvalidModelOutput) => fail .InvalidModelOutput,
+        .Err(_) => fail .ModelUnavailable,
+    }
+}
