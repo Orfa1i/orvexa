@@ -1,1 +1,569 @@
 namespace orvexa.obs
+
+/// Closed set of clinical pipeline stages traced by OpenTelemetry (`pkg/otel`).
+@derive(Copy, Eq, Hash, Show)
+pub enum PipelineStage {
+    Intake,
+    Router,
+    SpecialistAgent,
+    KnowledgeRetrieval,
+    Synthesis,
+    ClinicianReview,
+    ReleaseAirlock,
+}
+
+/// Returns the canonical OpenTelemetry span name for `stage`.
+pub fn PipelineStage.span_name(stage: PipelineStage) -> view str {
+    match stage {
+        .Intake => "intake",
+        .Router => "router",
+        .SpecialistAgent => "specialist_agent",
+        .KnowledgeRetrieval => "knowledge_retrieval",
+        .Synthesis => "synthesis",
+        .ClinicianReview => "clinician_review",
+        .ReleaseAirlock => "release_airlock",
+    }
+}
+
+/// PHI-free metadata recorded onto OpenTelemetry spans.
+/// Intentionally holds ONLY opaque IDs, closed domain enums, and numeric counts — never `PhiText`.
+@derive(Copy, Eq, Show)
+pub struct StageTraceMeta {
+    pub tenant_id: orvexa.domain.TenantId,
+    pub case_id: orvexa.domain.CaseId,
+    pub specialty: Option<orvexa.domain.Specialty> = .None,
+    pub agent: Option<orvexa.domain.AgentLabel> = .None,
+    pub confidence: Option<orvexa.domain.ConfidenceBand> = .None,
+    pub degraded_sources: Option<u8> = .None,
+    pub state: Option<orvexa.domain.AssessmentState> = .None,
+}
+
+/// Outbound W3C Trace Context HTTP headers (`traceparent` and `tracestate`).
+@derive(Eq, Show)
+pub struct W3cTraceHeaders {
+    pub traceparent: str,
+    pub tracestate: str,
+}
+
+/// Extracts a W3C `TraceContext` from incoming `traceparent` and `tracestate` header values.
+pub fn extract_w3c_context(traceparent: str, tracestate: str = "") -> Option<otel.TraceContext> {
+    otel.extract_trace_context_from_str(traceparent, tracestate)
+}
+
+/// Serializes `ctx` into W3C `traceparent` and `tracestate` header values for downstream propagation.
+pub fn inject_w3c_headers(ctx: otel.TraceContext) -> W3cTraceHeaders {
+    W3cTraceHeaders {
+        traceparent: ctx.span.to_traceparent(),
+        tracestate: ctx.trace_state.to_header(),
+    }
+}
+
+/// Attaches the opaque `orvexa_tenant` entry to W3C `TraceState` (strictly PHI-free).
+pub fn with_tenant_tracestate(
+    move ctx: otel.TraceContext,
+    tenant_id: orvexa.domain.TenantId,
+) -> otel.TraceContext {
+    let tid_u64: u64 = tenant_id.id()
+    let ts = ctx.trace_state
+    let _ = (try ts.insert("orvexa_tenant", "t$tid_u64")).ok()
+    otel.TraceContext {
+        span: ctx.span,
+        trace_state: ts,
+    }
+}
+
+priv fn checked_i64(v: u64) -> i64 {
+    if v > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn specialty_code(s: orvexa.domain.Specialty) -> view str {
+    match s {
+        .InternalMedicine => "InternalMedicine",
+        .Cardiology => "Cardiology",
+        .Neurology => "Neurology",
+        .Paediatrics => "Paediatrics",
+        .EmergencyMedicine => "EmergencyMedicine",
+    }
+}
+
+priv fn confidence_code(c: orvexa.domain.ConfidenceBand) -> view str {
+    match c {
+        .High => "High",
+        .Moderate => "Moderate",
+        .Low => "Low",
+        .Insufficient => "Insufficient",
+    }
+}
+
+priv fn state_code(s: orvexa.domain.AssessmentState) -> view str {
+    match s {
+        .Intake => "Intake",
+        .Routed => "Routed",
+        .Assigned => "Assigned",
+        .Retrieving => "Retrieving",
+        .Synthesized => "Synthesized",
+        .InReview => "InReview",
+        .Rejected => "Rejected",
+        .Signed => "Signed",
+        .Released => "Released",
+        .Failed => "Failed",
+    }
+}
+
+priv fn pipeline_error_code(err: orvexa.pipeline.PipelineError) -> view str {
+    match err {
+        .DomainViolation { .. } => "DomainViolation",
+        .StoreFailure { .. } => "StoreFailure",
+        .AuditFailure { .. } => "AuditFailure",
+        .KnowledgeFailure { .. } => "KnowledgeFailure",
+        .EffectFailure { .. } => "EffectFailure",
+        .CaseAlreadyLeased => "CaseAlreadyLeased",
+        .CaseNotFound => "CaseNotFound",
+        .InvalidReviewState => "InvalidReviewState",
+        .MissingAssessment => "MissingAssessment",
+        .MissingReviewNotice => "MissingReviewNotice",
+        .TaskFailed => "TaskFailed",
+    }
+}
+
+priv fn apply_stage_attributes(mut span: otel.Span, meta: StageTraceMeta) {
+    let tid_u64: u64 = meta.tenant_id.id()
+    let cid_u64: u64 = meta.case_id.id()
+    span.set_int("tenant.id", checked_i64(tid_u64))
+    span.set_int("case.id", checked_i64(cid_u64))
+    if meta.specialty is .Some(sp) {
+        span.set_str("orvexa.specialty", specialty_code(sp).to_owned())
+    }
+    if meta.agent is .Some(ag) {
+        span.set_str("orvexa.agent", orvexa.domain.AgentLabel.display(ag).to_owned())
+    }
+    if meta.confidence is .Some(cf) {
+        span.set_str("orvexa.confidence", confidence_code(cf).to_owned())
+    }
+    if meta.degraded_sources is .Some(ds) {
+        span.set_int("orvexa.degraded_sources", ds.to_u64().to_i64())
+    }
+    if meta.state is .Some(st) {
+        span.set_str("orvexa.state", state_code(st).to_owned())
+    }
+}
+
+/// PHI-free OpenTelemetry tracer + bounded `BatchProcessor` for Orvexa pipeline execution.
+pub struct OrvexaTracer {
+    pub resource: otel.Resource,
+    pub tracer: otel.Tracer,
+    pub processor: otel.BatchProcessor,
+}
+
+/// Constructs a production `OrvexaTracer` seeded from OS entropy (`std.sys.Random`).
+pub fn OrvexaTracer.new(
+    service_name: str = "orvexa",
+    service_version: str = "0.1.0",
+) -> OrvexaTracer needs { std.sys.Random } fails { std.os.Errno } {
+    let res = otel.Resource.with_service_name(service_name)
+    let tracer = otel.Tracer.new(otel.TracerConfig {
+        scope: otel.Scope.new("orvexa.pipeline", service_version),
+        sampler: otel.Sampler.parent_based(otel.SampleRule.always_on()),
+    })?
+    let processor = otel.BatchProcessor.new(res.clone(), otel.BatchConfig.default())
+    OrvexaTracer {
+        resource: res,
+        tracer,
+        processor,
+    }
+}
+
+/// Constructs a deterministic `OrvexaTracer` for reproducible offline tests.
+pub fn OrvexaTracer.seeded(
+    seed: u64,
+    service_name: str = "orvexa",
+    service_version: str = "0.1.0",
+) -> OrvexaTracer {
+    let res = otel.Resource.with_service_name(service_name)
+    let tracer = otel.Tracer.seeded(otel.TracerConfig {
+        scope: otel.Scope.new("orvexa.pipeline", service_version),
+        sampler: otel.Sampler.parent_based(otel.SampleRule.always_on()),
+    }, seed)
+    let processor = otel.BatchProcessor.new(res.clone(), otel.BatchConfig.default())
+    OrvexaTracer {
+        resource: res,
+        tracer,
+        processor,
+    }
+}
+
+/// Starts a stage span at explicit `start_ns` with only PHI-free metadata.
+pub fn OrvexaTracer.start_stage(
+    mut ot: OrvexaTracer,
+    stage: PipelineStage,
+    parent: Option<otel.TraceContext>,
+    start_ns: u64,
+    meta: StageTraceMeta,
+) -> otel.Span {
+    let span = ot.tracer.start_span(
+        PipelineStage.span_name(stage).to_owned(),
+        .Internal,
+        parent,
+        start_ns,
+    )
+    apply_stage_attributes(mut span, meta)
+    span
+}
+
+/// Finishes `span` at explicit `end_ns`, records status, enqueues into `BatchProcessor`,
+/// and returns its `TraceContext` for downstream stage propagation.
+pub fn OrvexaTracer.finish_stage(
+    mut ot: OrvexaTracer,
+    move span: otel.Span,
+    end_ns: u64,
+    ok: bool,
+    final_meta: StageTraceMeta,
+    err_code: str = "",
+) -> otel.TraceContext {
+    let ctx = span.context.clone()
+    apply_stage_attributes(mut span, final_meta)
+    if ok {
+        span.set_status(.Ok)
+    } else {
+        let code = if err_code.is_empty() { "PipelineError" } else { err_code.clone() }
+        span.set_status(.Error(code))
+    }
+    let _ = ot.processor.end_span(move span, end_ns)
+    ctx
+}
+
+/// Flushes a batch at `now_ms` from `BatchProcessor` into `exporter`, returning spans exported.
+pub fn OrvexaTracer.flush_to_memory(
+    mut ot: OrvexaTracer,
+    mut exporter: otel.MemoryExporter,
+    now_ms: u64,
+) -> u64 {
+    let batch = ot.processor.take_batch(now_ms)
+    let count = batch.len()
+    exporter.export(move batch)
+    count
+}
+
+/// Drains all buffered spans from `BatchProcessor` into `exporter`, returning spans exported.
+pub fn OrvexaTracer.drain_to_memory(
+    mut ot: OrvexaTracer,
+    mut exporter: otel.MemoryExporter,
+) -> u64 {
+    let batch = ot.processor.drain_all()
+    let count = batch.len()
+    exporter.export(move batch)
+    count
+}
+
+/// Encodes all spans in `exporter` to OTLP/JSON via `otel.encode_spans_json`.
+pub fn OrvexaTracer.encode_spans_json(ot: OrvexaTracer, exporter: otel.MemoryExporter) -> str {
+    otel.encode_spans_json(ot.resource, exporter.spans())
+}
+
+/// Builds an OTLP `ExportTraceRequest` containing all spans currently in `exporter`.
+pub fn OrvexaTracer.build_export_request(ot: OrvexaTracer, exporter: otel.MemoryExporter) -> otel.ExportTraceRequest {
+    let copied: Vec<otel.SpanData> = Vec.with_capacity(exporter.len())
+    for s in exporter.spans() {
+        copied.push(s.clone())
+    }
+    otel.ExportTraceRequest {
+        resource_spans: [
+            otel.ResourceSpans {
+                resource: ot.resource.clone(),
+                scope_spans: [
+                    otel.ScopeSpans {
+                        scope: ot.tracer.scope.clone(),
+                        spans: copied,
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+/// Encodes all spans in `exporter` as an OTLP/JSON `ExportTraceServiceRequest`.
+pub fn OrvexaTracer.encode_export_request_json(ot: OrvexaTracer, exporter: otel.MemoryExporter) -> str {
+    let req = ot.build_export_request(exporter)
+    otel.encode_export_trace_json(req)
+}
+
+/// Encodes all spans in `exporter` as an OTLP/Protobuf `ExportTraceServiceRequest`.
+pub fn OrvexaTracer.encode_export_request_proto(ot: OrvexaTracer, exporter: otel.MemoryExporter) -> Vec<u8> {
+    let req = ot.build_export_request(exporter)
+    otel.encode_export_trace_request(req)
+}
+
+priv fn count_degraded_sources(statuses: Vec<orvexa.knowledge.SourceAttemptStatus>) -> u8 {
+    let count: u64 = 0u64
+    for st in statuses {
+        if !st.succeeded {
+            count += 1u64
+        }
+    }
+    if count > 255u64 { 255u8 } else { count.to_u8() }
+}
+
+/// Executes the full 7-stage clinical pipeline (`intake` -> `router` -> `specialist_agent` ->
+/// `knowledge_retrieval` -> `synthesis` -> `clinician_review` -> `release_airlock`), recording
+/// strictly PHI-free OpenTelemetry spans into `ot.processor` with W3C `TraceContext` propagation.
+pub fn run_traced_full_lifecycle(
+    mut ot: OrvexaTracer,
+    parent_ctx: Option<otel.TraceContext>,
+    scope: orvexa.store.TenantScope,
+    book: orvexa.pipeline.LeaseBook,
+    pcase: orvexa.domain.PatientCase,
+    idempotency_key: Option<str>,
+    endpoints: orvexa.knowledge.KnowledgeEndpoints,
+    retry_cfg: orvexa.knowledge.KnowledgeRetryConfig,
+    move action: orvexa.pipeline.ClinicianAction,
+) -> (orvexa.pipeline.ReleasedRecord, otel.TraceContext) needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+    orvexa.effects.HttpCall,
+    std.sys.Clock,
+} fails { orvexa.pipeline.PipelineError } {
+    let tid = scope.tenant_id()
+    let cid = pcase.case_id
+    let root_parent: Option<otel.TraceContext> = match parent_ctx.clone() {
+        .Some(c) => .Some(with_tenant_tracestate(move c, tid)),
+        .None => .None,
+    }
+
+    // Stage 1: intake
+    let s1_start: u64 = orvexa.effects.Clock.now_ns()
+    let sp1 = ot.start_stage(.Intake, root_parent, s1_start, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        state: .Some(.Intake),
+    })
+    let lc0 = match (try orvexa.pipeline.intake_case(scope, pcase, idempotency_key)) {
+        .Ok(lc) => lc,
+        .Err(err) => {
+            let _ = ot.finish_stage(move sp1, orvexa.effects.Clock.now_ns(), false, StageTraceMeta {
+                tenant_id: tid,
+                case_id: cid,
+                state: .Some(.Failed),
+            }, pipeline_error_code(err).to_owned())
+            fail err
+        },
+    }
+    let ctx1 = ot.finish_stage(move sp1, orvexa.effects.Clock.now_ns(), true, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        state: .Some(lc0.state),
+    })
+
+    // Stage 2: router
+    let s2_start: u64 = orvexa.effects.Clock.now_ns()
+    let sp2 = ot.start_stage(.Router, .Some(ctx1.clone()), s2_start, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        state: .Some(lc0.state),
+    })
+    let (lc1, decision) = match (try orvexa.pipeline.route_case(scope, move lc0, pcase)) {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            let _ = ot.finish_stage(move sp2, orvexa.effects.Clock.now_ns(), false, StageTraceMeta {
+                tenant_id: tid,
+                case_id: cid,
+                state: .Some(.Failed),
+            }, pipeline_error_code(err).to_owned())
+            fail err
+        },
+    }
+    let ctx2 = ot.finish_stage(move sp2, orvexa.effects.Clock.now_ns(), true, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        specialty: .Some(decision.specialty),
+        agent: .Some(decision.agent_label),
+        state: .Some(lc1.state),
+    })
+
+    // Stage 3: specialist_agent
+    let s3_start: u64 = orvexa.effects.Clock.now_ns()
+    let sp3 = ot.start_stage(.SpecialistAgent, .Some(ctx2), s3_start, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        specialty: .Some(decision.specialty),
+        agent: .Some(decision.agent_label),
+        state: .Some(lc1.state),
+    })
+    let (lc2, lease) = try {
+        orvexa.pipeline.assign_specialist_agent(scope, book, move lc1, decision)?
+    } catch {
+        err => {
+            let _ = ot.finish_stage(move sp3, orvexa.effects.Clock.now_ns(), false, StageTraceMeta {
+                tenant_id: tid,
+                case_id: cid,
+                specialty: .Some(decision.specialty),
+                agent: .Some(decision.agent_label),
+                state: .Some(.Failed),
+            }, pipeline_error_code(err).to_owned())
+            fail err
+        },
+    }
+    let ctx3 = ot.finish_stage(move sp3, orvexa.effects.Clock.now_ns(), true, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        specialty: .Some(decision.specialty),
+        agent: .Some(decision.agent_label),
+        state: .Some(lc2.state),
+    })
+
+    // Stages 4 & 5: knowledge_retrieval -> synthesis
+    let s4_start: u64 = orvexa.effects.Clock.now_ns()
+    let sp4 = ot.start_stage(.KnowledgeRetrieval, .Some(ctx3), s4_start, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        specialty: .Some(decision.specialty),
+        agent: .Some(decision.agent_label),
+        state: .Some(.Retrieving),
+    })
+    let env = match (try orvexa.pipeline.retrieve_synthesize_to_review(
+        scope,
+        book,
+        move lease,
+        move lc2,
+        pcase,
+        decision,
+        endpoints,
+        retry_cfg,
+    )) {
+        .Ok(e) => move e,
+        .Err(err) => {
+            let _ = ot.finish_stage(move sp4, orvexa.effects.Clock.now_ns(), false, StageTraceMeta {
+                tenant_id: tid,
+                case_id: cid,
+                specialty: .Some(decision.specialty),
+                agent: .Some(decision.agent_label),
+                state: .Some(.Failed),
+            }, pipeline_error_code(err).to_owned())
+            fail err
+        },
+    }
+    let degraded_cnt = count_degraded_sources(env.evidence_statuses)
+    let syn_end: u64 = orvexa.effects.Clock.now_ns()
+    let ctx4 = ot.finish_stage(move sp4, syn_end, true, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        specialty: .Some(decision.specialty),
+        agent: .Some(decision.agent_label),
+        degraded_sources: .Some(degraded_cnt),
+        state: .Some(.Retrieving),
+    })
+
+    let conf_opt: Option<orvexa.domain.ConfidenceBand> = match env.lifecycle.assessment {
+        .Some(out) => .Some(out.confidence),
+        .None => .None,
+    }
+    let sp5 = ot.start_stage(.Synthesis, .Some(ctx4), syn_end, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        specialty: .Some(decision.specialty),
+        agent: .Some(decision.agent_label),
+        confidence: conf_opt,
+        degraded_sources: .Some(degraded_cnt),
+        state: .Some(.Synthesized),
+    })
+    let ctx5 = ot.finish_stage(move sp5, orvexa.effects.Clock.now_ns(), true, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        specialty: .Some(decision.specialty),
+        agent: .Some(decision.agent_label),
+        confidence: conf_opt,
+        degraded_sources: .Some(degraded_cnt),
+        state: .Some(env.lifecycle.state),
+    })
+
+    // Stage 6: clinician_review
+    let s6_start: u64 = orvexa.effects.Clock.now_ns()
+    let sp6 = ot.start_stage(.ClinicianReview, .Some(ctx5), s6_start, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        specialty: .Some(decision.specialty),
+        agent: .Some(decision.agent_label),
+        confidence: conf_opt,
+        degraded_sources: .Some(degraded_cnt),
+        state: .Some(env.lifecycle.state),
+    })
+    let signed_lc = match (try orvexa.pipeline.apply_clinician_review(
+        scope,
+        move env.lifecycle,
+        pcase,
+        move action,
+        env.review_notice,
+    )) {
+        .Ok(lc) => move lc,
+        .Err(err) => {
+            let _ = ot.finish_stage(move sp6, orvexa.effects.Clock.now_ns(), false, StageTraceMeta {
+                tenant_id: tid,
+                case_id: cid,
+                specialty: .Some(decision.specialty),
+                agent: .Some(decision.agent_label),
+                confidence: conf_opt,
+                degraded_sources: .Some(degraded_cnt),
+                state: .Some(.Failed),
+            }, pipeline_error_code(err).to_owned())
+            fail err
+        },
+    }
+    let ctx6 = ot.finish_stage(move sp6, orvexa.effects.Clock.now_ns(), true, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        specialty: .Some(decision.specialty),
+        agent: .Some(decision.agent_label),
+        confidence: conf_opt,
+        degraded_sources: .Some(degraded_cnt),
+        state: .Some(signed_lc.state),
+    })
+
+    // Stage 7: release_airlock
+    let s7_start: u64 = orvexa.effects.Clock.now_ns()
+    let sp7 = ot.start_stage(.ReleaseAirlock, .Some(ctx6), s7_start, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        specialty: .Some(decision.specialty),
+        agent: .Some(decision.agent_label),
+        confidence: conf_opt,
+        degraded_sources: .Some(degraded_cnt),
+        state: .Some(signed_lc.state),
+    })
+    let released = match (try orvexa.pipeline.release_assessment(
+        scope,
+        move signed_lc,
+        pcase,
+        env.review_notice,
+    )) {
+        .Ok(rec) => move rec,
+        .Err(err) => {
+            let _ = ot.finish_stage(move sp7, orvexa.effects.Clock.now_ns(), false, StageTraceMeta {
+                tenant_id: tid,
+                case_id: cid,
+                specialty: .Some(decision.specialty),
+                agent: .Some(decision.agent_label),
+                confidence: conf_opt,
+                degraded_sources: .Some(degraded_cnt),
+                state: .Some(.Failed),
+            }, pipeline_error_code(err).to_owned())
+            fail err
+        },
+    }
+    let ctx7 = ot.finish_stage(move sp7, orvexa.effects.Clock.now_ns(), true, StageTraceMeta {
+        tenant_id: tid,
+        case_id: cid,
+        specialty: .Some(released.output.specialty),
+        agent: .Some(released.output.agent_label),
+        confidence: .Some(released.output.confidence),
+        degraded_sources: .Some(degraded_cnt),
+        state: .Some(released.lifecycle.state),
+    })
+
+    (released, ctx7)
+}

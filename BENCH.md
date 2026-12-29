@@ -1,6 +1,6 @@
 # Orvexa Benchmarks & Artifact Sizes
 
-> Phase 9 records WASM bundle sizes and surface build metrics. Phase 10 adds `blood bench` hot-path latency and throughput measurements.
+> Phase 9 records WASM bundle sizes and surface build metrics. Phase 10 adds `blood bench` hot-path latency and throughput measurements plus release native binary sizes.
 
 ## 1. Environment
 
@@ -9,7 +9,7 @@
 - **LLVM / Linker**: LLVM `23.1.7` (`clang.exe`, `lld-link.exe`, `wasm-ld.exe`)
 - **Node.js / Browser Verification**: Node `v22.19.0`, Google Chrome (headless)
 
-## 2. WebAssembly Artifact Sizes (Phase 9)
+## 2. WebAssembly Artifact Sizes (Phase 9 & 10)
 
 All WASM artifacts are built from the shared `orvexa.ui_shared` (`caps: []`) + `orvexa.domain` (`caps: []`) codebase with zero `std.Unsafe`.
 
@@ -18,13 +18,21 @@ All WASM artifacts are built from the shared `orvexa.ui_shared` (`caps: []`) + `
 | `web/dist/orvexa_web.wasm` | `wasm32-unknown` (`--emit cdylib`, `--opt z`) | `blood build web --target wasm32-unknown --emit cdylib --opt z -o web/dist/orvexa_web.wasm` | `638,986` B (`624.0 KiB`) | `249,702` B (`243.8 KiB`) | `[]` (zero imports) | Instantiated in Node `v22.19.0` (Queue -> Review -> Edit Note -> SignOff -> Released) and rendered on HTML5 `<canvas>` in headless Chrome |
 | `web/dist/orvexa_wasi.wasm` | `wasm32-wasip1` (`--opt z`) | `blood build web --target wasm32-wasip1 --opt z -o web/dist/orvexa_wasi.wasm` | `29,913` B (`29.2 KiB`) | `13,692` B (`13.4 KiB`) | `wasi_snapshot_preview1` | Executed in Node `node:wasi` (`exit code 0`, verified `orvexa.ui_shared` + `orvexa.domain` airlock transitions) |
 
-## 3. Native UI Surface Builds (Phase 9)
+## 3. Release Native Binary Sizes (Phase 10)
 
-| Surface | Package | Build Command | Result |
-|---|---|---|---|
-| Native Desktop Physician Workstation | `orvexa.app` (`pkg/ui` + `ui.app` + `ui.kit`) | `blood build app` | `ok: built orvexa.app.main -> app.exe` |
-| Native Admin Operator TUI | `orvexa.tui` (`pkg/tui` + `pkg/terminal`, zero C) | `blood build tui` | `ok: built orvexa.tui.main -> tui.exe` |
+| Surface | Package | Release Build Command | Artifact Path | Raw Bytes |
+|---|---|---|---|---|
+| Loopback HTTP JSON API | `orvexa.api` (`pkg/http` + full 7-stage pipeline) | `blood build --release api -o dist/orvexa-api.exe` | `dist/orvexa-api.exe` | `2,432,000` B (`2.32 MiB`) |
+| Native Desktop Physician Workstation | `orvexa.app` (`pkg/ui` + `ui.app` + `ui.kit`) | `blood build --release app -o dist/orvexa-app.exe` | `dist/orvexa-app.exe` | `1,507,840` B (`1.44 MiB`) |
+| Native Admin Operator TUI | `orvexa.tui` (`pkg/tui` + `pkg/terminal`, zero C) | `blood build --release tui -o dist/orvexa-tui.exe` | `dist/orvexa-tui.exe` | `960,000` B (`937.5 KiB`) |
 
-## 4. Hot-Path Benchmarks (`blood bench`)
+## 4. Hot-Path Benchmarks (`blood bench`, `-O3`)
 
-_To be populated in Phase 10 (case intake, state transitions, JSON serialization, retrieval fan-out)._
+Measured in `obs/bench.blood` using `blood bench` (`-O3`, pure functions with zero `needs`):
+
+| Benchmark | Workload | Median (`ns/iter`) | p95 (`ns/iter`) | Throughput (`MB/s`) | Peak RSS |
+|---|---|---|---|---|---|
+| `orvexa.obs.bench_case_intake` | Refinement `.check()` bounds (`NonZeroId`, `AgeMonths`, 6 vitals, `Icd10Code`, `SnomedCode`) + hemodynamic check + `CaseLifecycle.new` | `10.33` | `11.91` | `-` | `3.7 MiB` |
+| `orvexa.obs.bench_state_transitions` | Full 8-step legal state sequence (`Intake -> Routed -> Assigned -> Retrieving -> Synthesized -> InReview -> Signed -> Released`) | `268.5` | `287.6` | `-` | `3.7 MiB` |
+| `orvexa.obs.bench_json_roundtrip` | `std.json.encode` + `std.json.decode` of structured assessment + 3 source-backed citations + signature | `2155.8` | `2560.2` | `311.7` | `3.8 MiB` |
+| `orvexa.obs.bench_retrieval_fanout` | Triage classification (`classify_case`) + 4-source JSON decoding (`PubMed`, `openFDA`, `RxNorm`, `ModelEndpoint`) + `SourceMask` & `ConfidenceBand.degrade_for_sources` | `1344.2` | `1806.5` | `-` | `3.7 MiB` |

@@ -1,0 +1,332 @@
+namespace orvexa.obs
+
+@derive(Eq, std.Json)
+priv struct BenchCitationPayload {
+    source: orvexa.domain.KnowledgeSource,
+    external_id: str,
+    icd10: Option<str> = .None,
+    snomed: Option<str> = .None,
+}
+
+@derive(Eq, std.Json)
+priv struct BenchAssessmentPayload {
+    case_id: u64,
+    tenant_id: u64,
+    specialty: orvexa.domain.Specialty,
+    agent_label: orvexa.domain.AgentLabel,
+    confidence: orvexa.domain.ConfidenceBand,
+    source_mask: u8,
+    citations: Vec<BenchCitationPayload>,
+    summary: str,
+    for_clinician_review: bool,
+    signature: Option<orvexa.domain.SignatureRecord> = .None,
+}
+
+@derive(Eq, std.Json)
+priv struct BenchSourceHit {
+    external_id: str,
+    icd10: Option<str> = .None,
+    snomed: Option<str> = .None,
+}
+
+@derive(Eq, std.Json)
+priv struct BenchSourceResp {
+    hits: Vec<BenchSourceHit> = [],
+}
+
+@derive(Eq, std.Json)
+priv struct BenchModelResp {
+    confidence: str,
+    summary: str,
+    icd10: Option<str> = .None,
+}
+
+priv fn bench_make_phi(raw: str) -> orvexa.domain.PhiText {
+    match orvexa.domain.PhiText.from_redacted(std.Redacted.new(raw.clone())) {
+        .Some(p) => p,
+        .None => bench_make_phi("fallback"),
+    }
+}
+
+priv fn bench_make_sample_case() -> orvexa.domain.PatientCase {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(10u64))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(1001u64))
+    let pid = orvexa.domain.PatientOpaqueId.new(orvexa.domain.NonZeroId(9001u64))
+    let vitals = orvexa.domain.Vitals {
+        heart_rate: orvexa.domain.HeartRateBpm(94u16),
+        systolic_bp: orvexa.domain.SystolicMmHg(142u16),
+        diastolic_bp: orvexa.domain.DiastolicMmHg(88u16),
+        spo2: orvexa.domain.SpO2Pct(97u8),
+        resp_rate: orvexa.domain.RespRateBpm(18u8),
+        temp_tenths_c: orvexa.domain.TempTenthsC(371u16),
+    }
+    orvexa.domain.PatientCase {
+        case_id: cid,
+        tenant_id: tid,
+        patient_id: pid,
+        age_months: orvexa.domain.AgeMonths(624u16),
+        vitals,
+        chief_complaint: bench_make_phi("Substernal chest pain with diaphoresis"),
+        clinical_notes: bench_make_phi("ECG shows non-specific ST changes; troponin pending"),
+        suspected_icd10: orvexa.domain.Icd10Code.check("I21.0"),
+        current_meds: [
+            orvexa.domain.MedicationDose {
+                rx_code: orvexa.domain.SnomedCode.check("387458008") ?? orvexa.domain.SnomedCode.check("123456").unwrap_or(bench_fallback_snomed()),
+                dosage_mg: orvexa.domain.DosageMg(81u32),
+            },
+        ],
+    }
+}
+
+priv fn bench_fallback_snomed() -> orvexa.domain.SnomedCode {
+    match orvexa.domain.SnomedCode.check("123456") {
+        .Some(c) => c,
+        .None => bench_fallback_snomed(),
+    }
+}
+
+priv fn bench_make_sample_citations() -> Vec<orvexa.domain.Citation> {
+    let c1_id = orvexa.domain.ExternalRefId.check("PMID:38910214") ?? bench_fallback_ext_ref()
+    let c2_id = orvexa.domain.ExternalRefId.check("FDA:NDC-0001") ?? bench_fallback_ext_ref()
+    let c3_id = orvexa.domain.ExternalRefId.check("RXNORM:1191") ?? bench_fallback_ext_ref()
+    [
+        orvexa.domain.Citation {
+            source: .PubMed,
+            external_id: c1_id,
+            icd10: orvexa.domain.Icd10Code.check("I21.0"),
+            snomed: .None,
+        },
+        orvexa.domain.Citation {
+            source: .OpenFda,
+            external_id: c2_id,
+            icd10: .None,
+            snomed: orvexa.domain.SnomedCode.check("387458008"),
+        },
+        orvexa.domain.Citation {
+            source: .RxNorm,
+            external_id: c3_id,
+            icd10: .None,
+            snomed: orvexa.domain.SnomedCode.check("387458008"),
+        },
+    ]
+}
+
+priv fn bench_fallback_ext_ref() -> orvexa.domain.ExternalRefId {
+    match orvexa.domain.ExternalRefId.check("PMID:100") {
+        .Some(r) => r,
+        .None => bench_fallback_ext_ref(),
+    }
+}
+
+priv fn bench_make_assessment(pcase: orvexa.domain.PatientCase, cits: Vec<orvexa.domain.Citation>) -> orvexa.domain.AssessmentOutput {
+    orvexa.domain.AssessmentOutput {
+        case_id: pcase.case_id,
+        tenant_id: pcase.tenant_id,
+        specialty: .Cardiology,
+        agent_label: .CardiologyAgent,
+        confidence: .High,
+        source_mask: orvexa.domain.SOURCE_MASK_ALL,
+        citations: cits.clone(),
+        summary: bench_make_phi("FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY | Cardiology agent: Evaluate ACS protocol."),
+        for_clinician_review: true,
+        signature: .None,
+    }
+}
+
+/// Hot-path benchmark 1: Case intake refinement checks, hemodynamic consistency, and `CaseLifecycle.new`.
+pub fn bench_case_intake(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let tid_raw: u64 = 10u64
+    let cid_raw: u64 = 1001u64
+    while b.step() {
+        cid_raw += 1u64
+        let .Some(nz_t) = orvexa.domain.NonZeroId.check(tid_raw) else { continue }
+        let .Some(nz_c) = orvexa.domain.NonZeroId.check(cid_raw) else { continue }
+        let .Some(age) = orvexa.domain.AgeMonths.check(624u16) else { continue }
+        let .Some(hr) = orvexa.domain.HeartRateBpm.check(94u16) else { continue }
+        let .Some(sys) = orvexa.domain.SystolicMmHg.check(142u16) else { continue }
+        let .Some(dia) = orvexa.domain.DiastolicMmHg.check(88u16) else { continue }
+        let .Some(spo2) = orvexa.domain.SpO2Pct.check(97u8) else { continue }
+        let .Some(rr) = orvexa.domain.RespRateBpm.check(18u8) else { continue }
+        let .Some(temp) = orvexa.domain.TempTenthsC.check(371u16) else { continue }
+        let .Some(icd) = orvexa.domain.Icd10Code.check("I21.0") else { continue }
+        let .Some(sno) = orvexa.domain.SnomedCode.check("387458008") else { continue }
+
+        let vitals = orvexa.domain.Vitals {
+            heart_rate: hr,
+            systolic_bp: sys,
+            diastolic_bp: dia,
+            spo2,
+            resp_rate: rr,
+            temp_tenths_c: temp,
+        }
+        let consistent = orvexa.domain.Vitals.is_hemodynamically_consistent(vitals)
+        let lc = orvexa.domain.CaseLifecycle.new(
+            orvexa.domain.CaseId.new(nz_c),
+            orvexa.domain.TenantId.new(nz_t),
+        )
+        let step_val: u64 = lc.case_id.id()
+            + age.to_u64()
+            + icd.as_str().len()
+            + sno.as_str().len()
+            + if consistent { 1u64 } else { 0u64 }
+        acc = acc.wrapping_add(step_val.black_box())
+    }
+    acc
+}
+
+/// Hot-path benchmark 2: Full legal state-machine lifecycle (`Intake -> ... -> Signed -> Released`).
+pub fn bench_state_transitions(mut b: std.perf.Bencher) -> u64 {
+    let pcase = bench_make_sample_case()
+    let cits = bench_make_sample_citations()
+    let base_out = bench_make_assessment(pcase, cits)
+    let sig = orvexa.domain.SignatureRecord {
+        signature_id: orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(5001u64)),
+        clinician_id: orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(42u64)),
+        signed_at_ns: orvexa.domain.EpochNs(1_735_488_000_000_000_000u64),
+        decision: .Accepted,
+    }
+    let acc: u64 = 0u64
+
+    while b.step() {
+        let lc0 = orvexa.domain.CaseLifecycle.new(pcase.case_id, pcase.tenant_id)
+        let out_copy = base_out.clone()
+        let final_res: Result<orvexa.domain.CaseLifecycle, orvexa.domain.DomainError> = try {
+            let l1 = lc0.transition(.Routed)?
+            let l2 = l1.transition(.Assigned, orvexa.domain.TransitionPayload {
+                agent: .Some(.CardiologyAgent),
+            })?
+            let l3 = l2.transition(.Retrieving)?
+            let l4 = l3.transition(.Synthesized, orvexa.domain.TransitionPayload {
+                assessment: .Some(move out_copy),
+            })?
+            let l5 = l4.transition(.InReview)?
+            let l6 = l5.transition(.Signed, orvexa.domain.TransitionPayload {
+                signature: .Some(sig),
+            })?
+            l6.transition(.Released)?
+        }
+        if move final_res is .Ok(done_lc) {
+            let code: u64 = if done_lc.state is .Released { 1u64 } else { 0u64 }
+            acc = acc.wrapping_add(code.black_box())
+        }
+    }
+    acc
+}
+
+/// Hot-path benchmark 3: `std.json.encode` + `std.json.decode` roundtrip of structured assessment + citations.
+pub fn bench_json_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let payload = BenchAssessmentPayload {
+        case_id: 1001u64,
+        tenant_id: 10u64,
+        specialty: .Cardiology,
+        agent_label: .CardiologyAgent,
+        confidence: .High,
+        source_mask: 15u8,
+        citations: [
+            BenchCitationPayload {
+                source: .PubMed,
+                external_id: "PMID:38910214",
+                icd10: .Some("I21.0"),
+            },
+            BenchCitationPayload {
+                source: .OpenFda,
+                external_id: "FDA:NDC-0001",
+                snomed: .Some("387458008"),
+            },
+            BenchCitationPayload {
+                source: .RxNorm,
+                external_id: "RXNORM:1191",
+                snomed: .Some("387458008"),
+            },
+        ],
+        summary: "FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY | Cardiology agent: Serial troponin and 12-lead ECG correlation recommended.",
+        for_clinician_review: true,
+        signature: .Some(orvexa.domain.SignatureRecord {
+            signature_id: orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(5001u64)),
+            clinician_id: orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(42u64)),
+            signed_at_ns: orvexa.domain.EpochNs(1_735_488_000_000_000_000u64),
+            decision: .Accepted,
+        }),
+    }
+    let sample_bytes = std.json.encode(payload).len()
+    b.set_bytes_per_iter(sample_bytes)
+    let acc: u64 = 0u64
+
+    while b.step() {
+        let encoded: str = std.json.encode(payload)
+        let dec_res: Result<BenchAssessmentPayload, std.json.Bad> = try {
+            std.json.decode<BenchAssessmentPayload>(encoded)?
+        }
+        let n: u64 = match move dec_res {
+            .Ok(decoded) => encoded.len() + decoded.citations.len(),
+            .Err(_) => 0u64,
+        }
+        acc = acc.wrapping_add(n.black_box())
+    }
+    acc
+}
+
+/// Hot-path benchmark 4: 4-source knowledge fan-out synthesis + confidence degradation computation.
+pub fn bench_retrieval_fanout(mut b: std.perf.Bencher) -> u64 {
+    let pcase = bench_make_sample_case()
+    let pubmed_json = "{\"hits\":[{\"external_id\":\"PMID:38910214\",\"icd10\":\"I21.0\"}]}"
+    let openfda_json = "{\"hits\":[{\"external_id\":\"FDA:NDC-0001\",\"snomed\":\"387458008\"}]}"
+    let rxnorm_json = "{\"hits\":[{\"external_id\":\"RXNORM:1191\",\"snomed\":\"387458008\"}]}"
+    let model_json = "{\"confidence\":\"High\",\"summary\":\"Serial troponin and cardiology consult recommended.\",\"icd10\":\"I21.0\"}"
+    let raw_jsons: [str; 3] = [pubmed_json, openfda_json, rxnorm_json]
+    let sources: [orvexa.domain.KnowledgeSource; 3] = [.PubMed, .OpenFda, .RxNorm]
+    let acc: u64 = 0u64
+
+    while b.step() {
+        let decision = orvexa.agents.classify_case(pcase)
+        let citations: Vec<orvexa.domain.Citation> = Vec.with_capacity(3u64)
+        let mask = orvexa.domain.SOURCE_MASK_NONE
+
+        for i in 0u64..3u64 {
+            let src = sources[i]
+            let dec_res: Result<BenchSourceResp, std.json.Bad> = try {
+                std.json.decode<BenchSourceResp>(raw_jsons[i])?
+            }
+            if move dec_res is .Ok(resp) {
+                for hit in resp.hits {
+                    if orvexa.domain.ExternalRefId.check(hit.external_id) is .Some(ext_id) {
+                        let icd_opt: Option<orvexa.domain.Icd10Code> = match hit.icd10 {
+                            .Some(raw) => orvexa.domain.Icd10Code.check(raw),
+                            .None => .None,
+                        }
+                        let sno_opt: Option<orvexa.domain.SnomedCode> = match hit.snomed {
+                            .Some(raw) => orvexa.domain.SnomedCode.check(raw),
+                            .None => .None,
+                        }
+                        citations.push(orvexa.domain.Citation {
+                            source: src,
+                            external_id: ext_id,
+                            icd10: icd_opt,
+                            snomed: sno_opt,
+                        })
+                        mask = orvexa.domain.SourceMask.with_bit(mask, orvexa.domain.KnowledgeSource.bit(src))
+                    }
+                }
+            }
+        }
+
+        let model_res: Result<BenchModelResp, std.json.Bad> = try {
+            std.json.decode<BenchModelResp>(model_json)?
+        }
+        let step_score: u64 = if move model_res is .Ok(mr) {
+            let full_mask = orvexa.domain.SourceMask.with_bit(mask, orvexa.domain.SOURCE_BIT_MODEL)
+            let base_conf: orvexa.domain.ConfidenceBand = if mr.confidence == "High" { .High } else { .Moderate }
+            let full_conf = orvexa.domain.ConfidenceBand.degrade_for_sources(base_conf, full_mask)
+            let degraded_mask = orvexa.domain.SourceMask(full_mask.to_u64().to_u8() & 11u8)
+            let degraded_conf = orvexa.domain.ConfidenceBand.degrade_for_sources(base_conf, degraded_mask)
+            let c_full: u64 = if full_conf is .High { 1u64 } else { 0u64 }
+            let c_deg: u64 = if degraded_conf is .Moderate { 1u64 } else { 0u64 }
+            citations.len() + c_full + c_deg + if decision.specialty is .Cardiology { 1u64 } else { 0u64 }
+        } else {
+            0u64
+        }
+        acc = acc.wrapping_add(step_score.black_box())
+    }
+    acc
+}

@@ -1,0 +1,326 @@
+namespace orvexa.obs
+
+priv fn make_obs_test_case(
+    tenant_raw: u64,
+    case_raw: u64,
+    spo2: u8,
+    complaint_txt: str,
+    notes_txt: str,
+    icd_opt: Option<str>,
+) -> orvexa.domain.PatientCase {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(tenant_raw))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(case_raw))
+    let pid = orvexa.domain.PatientOpaqueId.new(orvexa.domain.NonZeroId(9900u64 + case_raw))
+    let vitals = orvexa.domain.Vitals {
+        heart_rate: orvexa.domain.HeartRateBpm(92u16),
+        systolic_bp: orvexa.domain.SystolicMmHg(138u16),
+        diastolic_bp: orvexa.domain.DiastolicMmHg(84u16),
+        spo2: orvexa.domain.SpO2Pct(spo2),
+        resp_rate: orvexa.domain.RespRateBpm(18u8),
+        temp_tenths_c: orvexa.domain.TempTenthsC(371u16),
+    }
+    let cc = orvexa.domain.PhiText.from_redacted(std.Redacted.new(complaint_txt.clone())).unwrap_or(make_fallback_phi())
+    let notes = orvexa.domain.PhiText.from_redacted(std.Redacted.new(notes_txt.clone())).unwrap_or(make_fallback_phi())
+    let icd: Option<orvexa.domain.Icd10Code> = match icd_opt {
+        .Some(raw) => orvexa.domain.Icd10Code.check(raw),
+        .None => .None,
+    }
+    orvexa.domain.PatientCase {
+        case_id: cid,
+        tenant_id: tid,
+        patient_id: pid,
+        age_months: orvexa.domain.AgeMonths(588u16),
+        vitals,
+        chief_complaint: cc,
+        clinical_notes: notes,
+        suspected_icd10: icd,
+    }
+}
+
+priv fn make_fallback_phi() -> orvexa.domain.PhiText {
+    match orvexa.domain.PhiText.from_redacted(std.Redacted.new("fallback")) {
+        .Some(p) => p,
+        .None => make_fallback_phi(),
+    }
+}
+
+priv fn make_obs_stub_cfg(rxnorm_status: u16, model_summary: str) -> http.ClientStubConfig {
+    let rx_body = if rxnorm_status == 200u16 {
+        "{\"hits\":[{\"external_id\":\"RXNORM:1191\",\"snomed\":\"387458008\"}]}"
+    } else {
+        "{\"error\":\"rxnorm_unavailable\"}"
+    }
+    let model_body = "{\"confidence\":\"High\",\"summary\":\"$model_summary\",\"icd10\":\"I21.0\"}"
+    http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/pubmed" },
+            200u16,
+            "{\"hits\":[{\"external_id\":\"PMID:38910214\",\"icd10\":\"I21.0\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/openfda" },
+            200u16,
+            "{\"hits\":[{\"external_id\":\"FDA:NDC-0001\",\"snomed\":\"387458008\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/rxnorm" },
+            rxnorm_status,
+            rx_body,
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/assess" },
+            200u16,
+            model_body,
+        ))
+}
+
+priv fn span_has_str_attr(span: otel.SpanData, key: str, expected: str) -> bool {
+    for attr in span.attributes {
+        if attr.key == key {
+            if attr.value is .Str(v) {
+                if v == expected {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn span_has_int_attr(span: otel.SpanData, key: str, expected: i64) -> bool {
+    for attr in span.attributes {
+        if attr.key == key {
+            if attr.value is .Int(v) {
+                if v == expected {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn assert_no_canary_in_export(ot: OrvexaTracer, exporter: otel.MemoryExporter) needs { std.test.Asserts } {
+    for sp in exporter.spans() {
+        let shown = std.text.show(sp)
+        assert !shown.contains("CANARY_")
+        assert !sp.name.contains("CANARY_")
+    }
+    let spans_json = ot.encode_spans_json(exporter)
+    assert !spans_json.contains("CANARY_")
+    let req_json = ot.encode_export_request_json(exporter)
+    assert !req_json.contains("CANARY_")
+    let req_proto = ot.encode_export_request_proto(exporter)
+    assert req_proto.len() > 0u64
+    let proto_text = std.text.from_utf8_lossy(req_proto.view_of())
+    assert !proto_text.contains("CANARY_")
+}
+
+test "Gate 10 OTel traces all 7 pipeline stages with W3C propagation and zero CANARY PHI" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(10u64))
+    let now0 = orvexa.domain.EpochNs(1_735_488_000_000_000_000u64)
+    let scope = orvexa.store.TenantScope.from_auth(tid, now0)
+
+    let pcase = make_obs_test_case(
+        10u64,
+        501u64,
+        98u8,
+        "CANARY_PATIENT_JANE_DOE chest pain",
+        "CANARY_CLINICAL_NOTE_TROPONIN_ELEVATED",
+        .Some("I21.0"),
+    )
+    let edited_phi = orvexa.domain.PhiText.from_redacted(
+        std.Redacted.new("CANARY_CLINICIAN_AMENDMENT_NOTE"),
+    ).unwrap_or(make_fallback_phi())
+    let action = orvexa.pipeline.ClinicianAction.EditAndSign {
+        signature_id: orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(9101u64)),
+        clinician_id: orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(42u64)),
+        edited_summary: edited_phi,
+    }
+
+    let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let incoming_ts = "congo=t61rcWkgMzE"
+    let parent_ctx = extract_w3c_context(incoming_tp, incoming_ts)
+    assert parent_ctx.is_some()
+
+    let ot = OrvexaTracer.seeded(2026u64)
+    let stub_cfg = make_obs_stub_cfg(200u16, "CANARY_MODEL_SYNTHESIS_SUMMARY")
+    let book = orvexa.pipeline.LeaseBook.new()
+    defer orvexa.pipeline.LeaseBook.close(move book)
+
+    let (released, final_ctx) = provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Log.Fake,
+        orvexa.effects.AuditSink.Fake,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        http.Client.Stub(move stub_cfg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+    } {
+        run_traced_full_lifecycle(
+            mut ot,
+            parent_ctx,
+            scope,
+            book,
+            pcase,
+            .Some("idem-obs-501"),
+            orvexa.knowledge.KnowledgeEndpoints {},
+            orvexa.knowledge.KnowledgeRetryConfig { max_retries: 0u64 },
+            move action,
+        )?
+    }
+
+    assert released.lifecycle.state == .Released
+    assert released.output.confidence == .High
+
+    let hdrs = inject_w3c_headers(final_ctx)
+    assert hdrs.traceparent.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+    assert hdrs.tracestate.contains("orvexa_tenant=t10")
+    assert !hdrs.traceparent.contains("CANARY_")
+    assert !hdrs.tracestate.contains("CANARY_")
+
+    let exporter = otel.MemoryExporter.new()
+    let flushed = ot.flush_to_memory(mut exporter, 10_000u64)
+    assert flushed == 7u64
+    assert exporter.len() == 7u64
+
+    let spans = exporter.spans()
+    assert spans[0u64].name == "intake"
+    assert spans[1u64].name == "router"
+    assert spans[2u64].name == "specialist_agent"
+    assert spans[3u64].name == "knowledge_retrieval"
+    assert spans[4u64].name == "synthesis"
+    assert spans[5u64].name == "clinician_review"
+    assert spans[6u64].name == "release_airlock"
+
+    // Parent trace_id preserved across all 7 stages
+    for sp in spans {
+        assert sp.context.span.trace_id.to_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
+        assert span_has_int_attr(sp, "tenant.id", 10i64)
+        assert span_has_int_attr(sp, "case.id", 501i64)
+    }
+    assert span_has_str_attr(spans[6u64], "orvexa.specialty", "Cardiology")
+    assert span_has_str_attr(spans[6u64], "orvexa.agent", "Cardiology agent")
+    assert span_has_str_attr(spans[6u64], "orvexa.confidence", "High")
+    assert span_has_int_attr(spans[6u64], "orvexa.degraded_sources", 0i64)
+    assert span_has_str_attr(spans[6u64], "orvexa.state", "Released")
+
+    assert_no_canary_in_export(ot, exporter)
+}
+
+test "Gate 10 OTel degraded retrieval & failed intake traces record degraded count and zero CANARY PHI" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(20u64))
+    let now0 = orvexa.domain.EpochNs(1_735_488_001_000_000_000u64)
+    let scope = orvexa.store.TenantScope.from_auth(tid, now0)
+    let ot = OrvexaTracer.seeded(4040u64)
+    let book = orvexa.pipeline.LeaseBook.new()
+    defer orvexa.pipeline.LeaseBook.close(move book)
+
+    // 1. Degraded RxNorm path -> 1 degraded source, Moderate confidence
+    let pcase_deg = make_obs_test_case(
+        20u64,
+        601u64,
+        98u8,
+        "CANARY_DEGRADED_CHEST_PAIN",
+        "CANARY_DEGRADED_NOTES",
+        .Some("I21.0"),
+    )
+    let action_ok = orvexa.pipeline.ClinicianAction.Accept {
+        signature_id: orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(9201u64)),
+        clinician_id: orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(77u64)),
+    }
+    let stub_deg = make_obs_stub_cfg(503u16, "CANARY_DEGRADED_MODEL_OUT")
+    let (released, _ctx) = provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Log.Fake,
+        orvexa.effects.AuditSink.Fake,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        http.Client.Stub(move stub_deg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+    } {
+        run_traced_full_lifecycle(
+            mut ot,
+            .None,
+            scope,
+            book,
+            pcase_deg,
+            .Some("idem-deg-601"),
+            orvexa.knowledge.KnowledgeEndpoints {},
+            orvexa.knowledge.KnowledgeRetryConfig { max_retries: 0u64 },
+            move action_ok,
+        )?
+    }
+    assert released.output.confidence == .Moderate
+
+    // 2. Error path: hemodynamically inconsistent vitals (systolic 60 < diastolic 90)
+    let bad_vitals = orvexa.domain.Vitals {
+        heart_rate: orvexa.domain.HeartRateBpm(80u16),
+        systolic_bp: orvexa.domain.SystolicMmHg(60u16),
+        diastolic_bp: orvexa.domain.DiastolicMmHg(90u16),
+        spo2: orvexa.domain.SpO2Pct(96u8),
+        resp_rate: orvexa.domain.RespRateBpm(16u8),
+        temp_tenths_c: orvexa.domain.TempTenthsC(368u16),
+    }
+    let bad_case = orvexa.domain.PatientCase {
+        case_id: orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(602u64)),
+        tenant_id: tid,
+        patient_id: orvexa.domain.PatientOpaqueId.new(orvexa.domain.NonZeroId(9602u64)),
+        age_months: orvexa.domain.AgeMonths(400u16),
+        vitals: bad_vitals,
+        chief_complaint: orvexa.domain.PhiText.from_redacted(std.Redacted.new("CANARY_ERR_COMPLAINT")).unwrap_or(make_fallback_phi()),
+        clinical_notes: orvexa.domain.PhiText.from_redacted(std.Redacted.new("CANARY_ERR_NOTES")).unwrap_or(make_fallback_phi()),
+    }
+    let action_fail = orvexa.pipeline.ClinicianAction.Accept {
+        signature_id: orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(9202u64)),
+        clinician_id: orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(77u64)),
+    }
+    let stub_unused = make_obs_stub_cfg(200u16, "CANARY_UNUSED")
+    let err_res: Result<(orvexa.pipeline.ReleasedRecord, otel.TraceContext), orvexa.pipeline.PipelineError> = provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Log.Fake,
+        orvexa.effects.AuditSink.Fake,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        http.Client.Stub(move stub_unused),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+    } {
+        try {
+            run_traced_full_lifecycle(
+                mut ot,
+                .None,
+                scope,
+                book,
+                bad_case,
+                .None,
+                orvexa.knowledge.KnowledgeEndpoints {},
+                orvexa.knowledge.KnowledgeRetryConfig { max_retries: 0u64 },
+                move action_fail,
+            )?
+        }
+    }
+    assert err_res is .Err(.DomainViolation { err: .InvalidVitals })
+
+    let exporter = otel.MemoryExporter.new()
+    let drained = ot.drain_to_memory(mut exporter)
+    assert drained == 8u64
+
+    let spans = exporter.spans()
+    assert span_has_int_attr(spans[3u64], "orvexa.degraded_sources", 1i64)
+    assert span_has_str_attr(spans[4u64], "orvexa.confidence", "Moderate")
+    assert spans[7u64].name == "intake"
+    assert spans[7u64].status is .Error(_)
+    assert span_has_str_attr(spans[7u64], "orvexa.state", "Failed")
+
+    assert_no_canary_in_export(ot, exporter)
+}

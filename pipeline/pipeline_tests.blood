@@ -372,6 +372,7 @@ test "Gate 6 partial failure via http.Call.Loopback degrades ConfidenceBand & re
     }
 }
 
+@tag("vm")
 test "Gate 6 concurrency: Tasks.Deterministic multi-case pipeline is reproducible and never double-assigns an agent" {
     let endpoints = orvexa.knowledge.KnowledgeEndpoints {}
     let retry_cfg = orvexa.knowledge.KnowledgeRetryConfig { max_retries: 0u64 }

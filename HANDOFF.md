@@ -1,0 +1,62 @@
+# Orvexa — Session Handoff (`HANDOFF.md`)
+
+**Date:** 2026-12-29  
+**Workspace:** `C:\Users\PCD\hello\calculator\orvexa`  
+**Toolchain:** `blood 0.0.26 (#2be6ca2d, store vintage #33f2e756)` + LLVM `23.1.7` (Windows 11 Pro `x86_64`)
+
+---
+
+## 1. Accomplished (Phases 0–10 Complete)
+
+All 14 Blood workspace packages and all Section 5 deliverables are implemented, verified on a cold-cache `--db` store, and ready for Gate 10 review:
+
+- **Phase 0–1 (`workspace.blood`, `VERSIONS.md`, `CONVENTIONS.md`, `DECISIONS.md`):** Pinned Blood `0.0.26`, locked 28 offline `v0.0.26` packages (`package.lock`), isolated capabilities (`caps: []` on `domain/` and `ui_shared/`).
+- **Phase 2 (`domain/`):** 13 refined integer bounds, nominal IDs (`TenantId`, `CaseId`, `PatientOpaqueId`, `ClinicianId`, `SignatureId`), medical codes (`Icd10Code`, `SnomedCode`), non-`Show` `PhiText`, `AssessmentState`, `LEGAL_TRANSITIONS`, and `CaseLifecycle.transition`.
+- **Phase 3 (`effects/`):** Typed effects (`Db`, `Clock`, `HttpCall`, `Env`, `Log`, `Rand`, `AuditSink`) with live + deterministic fake layers.
+- **Phase 4 (`store/`):** Postgres DDL (`store/migrations/001_initial.sql`), sealed `TenantScope` / `ScopedQuery`, `linear struct DbTx`, `Store.Pg`, `Store.Memory`, and cross-tenant property tests (`verify.property`).
+- **Phase 5 (`audit/`):** Append-only BLAKE3 hash-chained audit log (`AuditStore.Pg` / `AuditStore.Memory`) with `linear struct AuditTicket` and failure-injection property tests.
+- **Phase 6 (`knowledge/`, `agents/`, `pipeline/`):** PubMed/openFDA/RxNorm/model adapters behind `HttpCall` + `pkg/schedule` retries/backoff/jitter, 5 specialty-named agents (`<Specialty> agent`), `LeaseBook` + `linear struct AgentLease`, `ReviewNotice`, and `std.tasks.Tasks.Deterministic` VM concurrency tests (`@tag("vm")`).
+- **Phase 7 (`verify/`):** `pkg/verify` 185-state / 278-edge exhaustive `Spec.explore` proof (`PROVED`), `Spec.conform` over real `CaseLifecycle.transition` (which caught the real `Signed -> Released` payload overwrite bug fixed in `76caaaa`), 4/4 `verify.breaks` mutants caught, 185-trace `LeaseBook` replay, and Mermaid `verify/STATECHART.md`.
+- **Phase 8 (`api/`, `PROXY.md`):** Loopback-only (`127.0.0.1:8080`) `pkg/http` JSON API, bearer auth -> `TenantScope`, `Idempotency-Key` BLAKE3 fingerprinting, `ApiPageSize` (`1..=100`), mandatory Caddy/nginx TLS termination (`PROXY.md`), and 11-route `"CANARY_"` PHI grep-assertion tests.
+- **Phase 9 (`ui_shared/`, `app/`, `web/`, `tui/`):** Shared 3-screen `pkg/ui` Physician Workstation (`Queue` -> `Review` -> `SignOff`) compiled to native desktop (`dist/orvexa-app.exe`), `wasm32-unknown --emit cdylib` (`web/dist/orvexa_web.wasm`, zero imports) + HTML5 `<canvas>`, `wasm32-wasip1` (`web/dist/orvexa_wasi.wasm`), and Admin TUI (`dist/orvexa-tui.exe`).
+- **Phase 10 (`obs/`, `BENCH.md`, `THREAT_MODEL.md`, `README.md`, `BLOOD_NOTES.md`):**
+  - `obs/obs.blood` & `obs/obs_tests.blood`: PHI-free OpenTelemetry (`pkg/otel`) tracing across all 7 stages (`intake`, `router`, `specialist_agent`, `knowledge_retrieval`, `synthesis`, `clinician_review`, `release_airlock`), W3C `traceparent`/`tracestate`, `BatchProcessor`, `MemoryExporter`, OTLP JSON & Proto encoding, and `"CANARY_"` grep assertions across normal, degraded, and failed runs.
+  - `obs/bench.blood` & `BENCH.md`: 4 pure `-O3` hot-path benchmarks (`bench_case_intake` 10.33 ns, `bench_state_transitions` 268.5 ns, `bench_json_roundtrip` 2155.8 ns / 311.7 MB/s, `bench_retrieval_fanout` 1344.2 ns).
+  - Integrated `THREAT_MODEL.md` (and removed temporary `orvexa_specs/`), updated `DECISIONS.md` (`D-009`), wrote `README.md` and `BLOOD_NOTES.md` with verified `file:line` citations.
+
+---
+
+## 2. Key Decisions & Why
+
+See `DECISIONS.md` (`D-001` through `D-009`):
+- **D-002/D-003:** 14-member workspace for capability/target separation; offline substitutions for 4 uncached packages (`std.Log`, `std.sys.Env`+`std.json`+`std.Redacted`, `sql.pg`+`Store.Memory`, `orvexa.web` JSON `FrameBuffers` bridge).
+- **D-006:** Fixed `Signed -> Released` immutability bypass caught by `Spec.conform` (`76caaaa`).
+- **D-008:** Declared `pkg/ui` shortcuts at `depth == 0` to bypass `pkg/ui/routing/authority.blood` container-shortcut pruning bug without `std.Unsafe`.
+- **D-009:** Tagged `Tasks.Deterministic` concurrency test `@tag("vm")` (`pipeline/pipeline_tests.blood:375`) so `blood test --release --all-reaching --skip-tag vm` executes all 46 native `-O3` tests cleanly while `blood test --all-reaching` (dev) and `--engine vm` execute the VM fiber test.
+
+---
+
+## 3. Current Verification State (Cold-Cache `--db` Sweep)
+
+All 12 checks passed sequentially on a fresh temporary `--db` store:
+1. `blood check`: `ok: check`
+2. `blood lint`: `ok: 0 lint findings`
+3. `blood test --all-reaching`: `47/47 passed` (`0 failed, 0 skipped, 0 refused`)
+4. `blood test --release --all-reaching --skip-tag vm`: `46/46 passed` (`0 failed, 0 skipped, 0 refused`)
+5. `blood test pipeline -k "concurrency" --engine vm`: `1/1 passed`
+6. `blood test verify`: `5/5 passed`
+7. `blood bench`: 4/4 benchmarks passed (`-O3`)
+8. `blood build --release api -o dist\orvexa-api.exe`: `2,432,000` B
+9. `blood build --release app -o dist\orvexa-app.exe`: `1,507,840` B
+10. `blood build --release tui -o dist\orvexa-tui.exe`: `960,000` B
+11. `blood build web --target wasm32-unknown --emit cdylib --opt z -o web\dist\orvexa_web.wasm`: `638,986` B
+12. `blood build web --target wasm32-wasip1 --opt z -o web\dist\orvexa_wasi.wasm`: `29,913` B
+
+---
+
+## 4. Known Stubs, Pre-Alpha Caveats, & Concrete Next Steps
+
+- **External backends in live deployment:** Connect `Store.Pg` + `AuditStore.Pg` (`sql.pg.Pooled`) to a live PostgreSQL instance running `store/migrations/001_initial.sql`, set `ORVEXA_API_TOKEN` / `ORVEXA_TENANT_ID` and knowledge/model endpoint URLs, and deploy behind Caddy/nginx (`PROXY.md`).
+- **KMS / Envelope Encryption:** Add an external KMS/encryption wrapper around `cases.*_enc` / `assessments.summary_enc` `BYTEA` payloads before persistence (`std.crypto` in Blood `0.0.26` is unaudited).
+- **WASM / Live API wiring:** Wire `orvexa.web` / `orvexa.app` state refresh to live `orvexa.api` endpoints (currently initialized from `sample_workstation_state()` for standalone/offline review).
+- **Live OTLP Export:** Wire `OrvexaTracer` batch flushing into `otel.http` / `otel.grpc` to forward PHI-free spans from `dist/orvexa-api.exe` to a collector.
