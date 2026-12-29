@@ -107,3 +107,17 @@ Applied DESIGN_BLUEPRINT.md §C to the shared `pkg/ui` workstation (desktop + wa
 - Default window is now 1500×960 (the screen is 1920×1032). `amend_field_id()` path is now `root/main/body/panes/left/amend_box/amend_field`.
 - Not reproduced: the mock's curved aurora light streaks (`pkg/ui` has no path/rotation drawing in the API used here), the shield-shaped logo, and the icons in the chips.
 - Verified: check ok, lint 0, 54/54 debug, 53/53 release. Screenshots of Queue, Review and Sign-off, plus a real mouse click on View → Light theme (the theme toggled and the menu closed).
+
+
+## 8. Vista Aero Glass pass (2026-12-29)
+
+- **Background:** the user's AI-generated aurora (`app/assets/vista-aurora.jpg`, 1920x1274) is converted to raw RGBA by `python app/assets/make_rgba.py` → `dist/assets/vista-aurora.rgba` (gitignored, about 9.8 MB). `app/app.blood` now opens the window itself (`ui.Window.open` + `run_with`), loads the RGBA from `<exe dir>/assets/` or `dist/assets/` and uploads it with `upload_image`. `draw()` cover-fits it behind every layer. If the file is missing, the UI falls back to the gradient canvas (this is also what the wasm build uses).
+- **New primitives** in `ui_shared/workstation.blood`: `gloss` (50% split reflection), `bounce`, `bevel`, `Aero` + `aero()` (glossy control body), `stxt` (1px drop-shadow text), `panel()` (dark outer hairline + 28/8/.45 shadow + lit glass sheet), `orb`, `info_orb`, and the presets `aqua`, `smoke`, `crimson` and `tinted`.
+- **Restyled:** pearl menu bar, shield logo, aqua stepper, beveled chips, Aqua/smoked/crimson buttons with recessed keycaps, ListView header with dividers, selected row (`#6BE5FF` rim + halo + gloss), LED confidence, 3D source orbs, copper `▲ HIGH` vital tiles, amber glass safety banner, blue (i) info orb, footer with a top highlight, glass attestation checkbox.
+- **Layout change:** `amend_field_id()` now goes through the extra `glass` level (`...amend_box.glass.amend_field`).
+- **Light theme:** chrome text (app bar, stepper, footer, screen titles) uses the fixed `Pal.chrome_text`/`chrome_muted`, because it always sits on the dark aurora or dark chrome.
+- **Not possible in pkg/ui on Windows (stated, not faked):**
+  - per-panel backdrop blur: the shell disables `UI_CAP_QUAD_FROST`;
+  - coloured outer glow: shadows are black only, so the selected-row glow is a translucent halo ring instead;
+  - restyling the native Win32 title bar;
+  - real CSS text-shadow: faked with a stacked offset copy.
