@@ -1,1 +1,615 @@
 namespace orvexa.audit
+
+/// PHI-free audit log errors.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AuditError {
+    SinkFailed,
+    BackendFailed,
+    HashEncodeFailed,
+    ChainTenantMismatch { at_seq: u64 },
+    ChainInvalidSeq { expected: u64, got: u64 },
+    ChainBrokenLink { at_seq: u64 },
+    ChainHashMismatch { at_seq: u64 },
+}
+
+/// Append-only, hash-chained, PHI-free audit log entry.
+///
+/// SECURITY NOTE (Pre-Alpha Blood `0.0.26`):
+/// `std.hash.Blake3` in pre-alpha Blood is unaudited. This hash chain provides
+/// tamper-evidence against accidental or casual log tampering and sequence gaps,
+/// NOT FIPS-validated cryptography or a substitute for OS/Postgres access control.
+@derive(Eq, Show, std.Json)
+pub struct AuditRecord {
+    pub seq: orvexa.domain.NonZeroId,
+    pub tenant_id: orvexa.domain.TenantId,
+    pub case_id: orvexa.domain.CaseId,
+    pub clinician_id: Option<orvexa.domain.ClinicianId> = .None,
+    pub timestamp_ns: orvexa.domain.EpochNs,
+    pub kind: orvexa.domain.AuditEventKind,
+    pub payload_hash: orvexa.domain.HashDigest,
+    pub prev_hash: orvexa.domain.HashDigest,
+    pub entry_hash: orvexa.domain.HashDigest,
+}
+
+/// Linear ticket issued when an audited pipeline step begins.
+///
+/// Must be consumed exactly once by `AuditTicket.record_ok(move ticket, ...)`
+/// or `AuditTicket.record_failure(move ticket, ...)`. Dropping a ticket on any
+/// `?` or early-return path is rejected at compile time (`linear_not_consumed`).
+pub linear struct AuditTicket {
+    priv tenant_id: orvexa.domain.TenantId,
+    priv case_id: orvexa.domain.CaseId,
+    priv step_state: orvexa.domain.AssessmentState,
+    priv started_at_ns: orvexa.domain.EpochNs,
+}
+
+pub fn AuditTicket.tenant_id(ticket: AuditTicket) -> orvexa.domain.TenantId {
+    ticket.tenant_id
+}
+
+pub fn AuditTicket.case_id(ticket: AuditTicket) -> orvexa.domain.CaseId {
+    ticket.case_id
+}
+
+pub fn AuditTicket.step_state(ticket: AuditTicket) -> orvexa.domain.AssessmentState {
+    ticket.step_state
+}
+
+pub fn AuditTicket.started_at_ns(ticket: AuditTicket) -> orvexa.domain.EpochNs {
+    ticket.started_at_ns
+}
+
+/// Computes a BLAKE3 `HashDigest` over arbitrary bytes (never storing the input).
+pub fn hash_payload_bytes(bytes: [u8]) -> orvexa.domain.HashDigest fails { AuditError } {
+    let raw: [u8; 32] = std.hash.blake3(bytes)
+    let hex: str = std.enc.hex_32(raw)
+    let .Some(digest) = orvexa.domain.HashDigest.check(hex) else {
+        fail .HashEncodeFailed
+    }
+    digest
+}
+
+/// Computes a one-way BLAKE3 `HashDigest` over `PhiText` without storing or logging PHI.
+pub fn hash_phi_digest(phi: orvexa.domain.PhiText) -> orvexa.domain.HashDigest fails { AuditError } {
+    let view_s: view str = orvexa.domain.PhiText.expose_view(phi)
+    let owned: str = view_s.to_owned()
+    let bs: Vec<u8> = std.bytes.of_str(owned)
+    hash_payload_bytes(bs.view_of())?
+}
+
+/// Computes a BLAKE3 `HashDigest` over a non-PHI UTF-8 payload string.
+pub fn hash_payload_str(s: str) -> orvexa.domain.HashDigest fails { AuditError } {
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    hash_payload_bytes(bs.view_of())?
+}
+
+priv fn state_tag(s: orvexa.domain.AssessmentState) -> u8 {
+    match s {
+        .Intake => 1u8,
+        .Routed => 2u8,
+        .Assigned => 3u8,
+        .Retrieving => 4u8,
+        .Synthesized => 5u8,
+        .InReview => 6u8,
+        .Rejected => 7u8,
+        .Signed => 8u8,
+        .Released => 9u8,
+        .Failed => 10u8,
+    }
+}
+
+priv fn source_tag(src: orvexa.domain.KnowledgeSource) -> u8 {
+    match src {
+        .PubMed => 1u8,
+        .OpenFda => 2u8,
+        .RxNorm => 3u8,
+        .ModelEndpoint => 4u8,
+    }
+}
+
+priv fn decision_tag(d: orvexa.domain.ReviewDecision) -> u8 {
+    match d {
+        .Accepted => 1u8,
+        .EditedAndAccepted => 2u8,
+        .Rejected => 3u8,
+    }
+}
+
+priv fn push_event_kind_bytes(mut buf: std.bytes.Bytes, kind: orvexa.domain.AuditEventKind) {
+    match kind {
+        .CaseIntaken => {
+            buf.push_byte(1u8)
+        },
+        .StateChanged { from, to } => {
+            buf.push_byte(2u8)
+            buf.push_byte(state_tag(from))
+            buf.push_byte(state_tag(to))
+        },
+        .KnowledgeQueried { source, succeeded } => {
+            buf.push_byte(3u8)
+            buf.push_byte(source_tag(source))
+            buf.push_byte(if succeeded { 1u8 } else { 0u8 })
+        },
+        .ClinicianSigned { decision } => {
+            buf.push_byte(4u8)
+            buf.push_byte(decision_tag(decision))
+        },
+        .AssessmentReleased => {
+            buf.push_byte(5u8)
+        },
+        .PipelineFailed { at_state } => {
+            buf.push_byte(6u8)
+            buf.push_byte(state_tag(at_state))
+        },
+    }
+}
+
+/// Computes the canonical entry hash over:
+/// `prev_hash || seq || timestamp_ns || tenant_id || case_id || event_kind || payload_hash`
+/// (with domain prefix and optional clinician_id binding).
+pub fn compute_entry_hash(
+    prev_hash: orvexa.domain.HashDigest,
+    seq: orvexa.domain.NonZeroId,
+    timestamp_ns: orvexa.domain.EpochNs,
+    tenant_id: orvexa.domain.TenantId,
+    case_id: orvexa.domain.CaseId,
+    clinician_id: Option<orvexa.domain.ClinicianId>,
+    kind: orvexa.domain.AuditEventKind,
+    payload_hash: orvexa.domain.HashDigest,
+) -> orvexa.domain.HashDigest fails { AuditError } {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str("orvexa.audit.v1|")
+    buf.push_str(prev_hash.as_str().to_owned())
+    buf.push_u64_be(seq)
+    buf.push_u64_be(timestamp_ns)
+    buf.push_u64_be(tenant_id.id())
+    buf.push_u64_be(case_id.id())
+    push_event_kind_bytes(mut buf, kind)
+    match clinician_id {
+        .Some(cid) => {
+            buf.push_byte(1u8)
+            buf.push_u64_be(cid.id())
+        },
+        .None => {
+            buf.push_byte(0u8)
+            buf.push_u64_be(0u64)
+        },
+    }
+    buf.push_str(payload_hash.as_str().to_owned())
+
+    let hasher = std.hash.Blake3.new()
+    hasher.update(buf.view_of())
+    let raw: [u8; 32] = hasher.finish()
+    let hex: str = std.enc.hex_32(raw)
+    let .Some(digest) = orvexa.domain.HashDigest.check(hex) else {
+        fail .HashEncodeFailed
+    }
+    digest
+}
+
+/// Append-only audit storage service.
+/// Intentionally exposes NO delete or update operations.
+pub service AuditStore {
+    fn append_chained(
+        tenant_id: orvexa.domain.TenantId,
+        case_id: orvexa.domain.CaseId,
+        clinician_id: Option<orvexa.domain.ClinicianId>,
+        timestamp_ns: orvexa.domain.EpochNs,
+        kind: orvexa.domain.AuditEventKind,
+        payload_hash: orvexa.domain.HashDigest,
+    ) -> AuditRecord fails { AuditError }
+    fn list_for_tenant(tenant_id: orvexa.domain.TenantId) -> Vec<AuditRecord> fails { AuditError }
+    fn head_for_tenant(tenant_id: orvexa.domain.TenantId) -> (u64, orvexa.domain.HashDigest) fails { AuditError }
+}
+
+/// Starts an audited pipeline step, issuing a linear `AuditTicket` that must be consumed
+/// via `record_ok(move ticket, ...)` or `record_failure(move ticket, ...)`.
+pub fn begin_step(
+    tenant_id: orvexa.domain.TenantId,
+    case_id: orvexa.domain.CaseId,
+    step_state: orvexa.domain.AssessmentState,
+) -> AuditTicket needs { orvexa.effects.Clock } {
+    let ts = orvexa.effects.Clock.now_ns()
+    AuditTicket {
+        tenant_id,
+        case_id,
+        step_state,
+        started_at_ns: ts,
+    }
+}
+
+priv fn finalize_ticket(
+    tenant_id: orvexa.domain.TenantId,
+    case_id: orvexa.domain.CaseId,
+    clinician_id: Option<orvexa.domain.ClinicianId>,
+    kind: orvexa.domain.AuditEventKind,
+    payload_hash: orvexa.domain.HashDigest,
+) -> AuditRecord needs { AuditStore, orvexa.effects.Clock, orvexa.effects.AuditSink } fails { AuditError } {
+    let ts = orvexa.effects.Clock.now_ns()
+    let rec = AuditStore.append_chained(tenant_id, case_id, clinician_id, ts, kind, payload_hash)?
+    try {
+        orvexa.effects.AuditSink.append(orvexa.domain.AuditEvent {
+            tenant_id: rec.tenant_id,
+            case_id: rec.case_id,
+            clinician_id: rec.clinician_id,
+            timestamp_ns: rec.timestamp_ns,
+            kind: rec.kind,
+            prev_hash: rec.prev_hash.clone(),
+            entry_hash: rec.entry_hash.clone(),
+        })?
+    } catch {
+        _err => fail .SinkFailed,
+    }
+    rec
+}
+
+/// Consumes `ticket` on step success and appends the hash-chained `AuditRecord`.
+pub fn AuditTicket.record_ok(
+    move ticket: AuditTicket,
+    kind: orvexa.domain.AuditEventKind,
+    payload_hash: orvexa.domain.HashDigest,
+    clinician_id: Option<orvexa.domain.ClinicianId> = .None,
+) -> AuditRecord needs { AuditStore, orvexa.effects.Clock, orvexa.effects.AuditSink } fails { AuditError } {
+    let AuditTicket { tenant_id, case_id, .. } = move ticket
+    finalize_ticket(tenant_id, case_id, clinician_id, kind, payload_hash)?
+}
+
+/// Consumes `ticket` on step failure and appends a `.PipelineFailed { at_state }` record.
+pub fn AuditTicket.record_failure(
+    move ticket: AuditTicket,
+    payload_hash: orvexa.domain.HashDigest,
+    clinician_id: Option<orvexa.domain.ClinicianId> = .None,
+) -> AuditRecord needs { AuditStore, orvexa.effects.Clock, orvexa.effects.AuditSink } fails { AuditError } {
+    let AuditTicket { tenant_id, case_id, step_state, .. } = move ticket
+    finalize_ticket(tenant_id, case_id, clinician_id, .PipelineFailed { at_state: step_state }, payload_hash)?
+}
+
+/// Verifies an entire per-tenant audit chain:
+/// - Same `tenant_id` across all records
+/// - Exact contiguous sequence numbers `1, 2, ..., n`
+/// - `records[0].prev_hash == HashDigest.genesis()`
+/// - `records[i].prev_hash == records[i - 1].entry_hash` for all `i >= 1`
+/// - Exact recomputed `entry_hash` matching `records[i].entry_hash`
+pub fn verify_chain(records: [AuditRecord]) fails { AuditError } {
+    let n: u64 = records.len
+    if n == 0u64 {
+        return
+    }
+    let expected_tid = records[0u64].tenant_id
+    let prev_expected = orvexa.domain.HashDigest.genesis()
+
+    for i in 0u64..n {
+        let r = records[i]
+        let expected_seq: u64 = i + 1u64
+        let got_seq: u64 = r.seq
+        if r.tenant_id != expected_tid {
+            fail .ChainTenantMismatch { at_seq: got_seq }
+        }
+        if got_seq != expected_seq {
+            fail .ChainInvalidSeq { expected: expected_seq, got: got_seq }
+        }
+        if r.prev_hash != prev_expected {
+            fail .ChainBrokenLink { at_seq: got_seq }
+        }
+        let recomputed = compute_entry_hash(
+            r.prev_hash,
+            r.seq,
+            r.timestamp_ns,
+            r.tenant_id,
+            r.case_id,
+            r.clinician_id,
+            r.kind,
+            r.payload_hash,
+        )?
+        if r.entry_hash != recomputed {
+            fail .ChainHashMismatch { at_seq: got_seq }
+        }
+        prev_expected = r.entry_hash.clone()
+    }
+}
+
+/// Pure boolean wrapper around `verify_chain`.
+pub fn is_chain_valid(records: [AuditRecord]) -> bool {
+    try {
+        verify_chain(records)?
+        true
+    } catch {
+        AuditError.SinkFailed
+        | AuditError.BackendFailed
+        | AuditError.HashEncodeFailed
+        | AuditError.ChainTenantMismatch { .. }
+        | AuditError.ChainInvalidSeq { .. }
+        | AuditError.ChainBrokenLink { .. }
+        | AuditError.ChainHashMismatch { .. } => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Offline In-Memory AuditStore
+// ---------------------------------------------------------------------------
+
+priv fn make_audit_store_mutex() -> std.sync.Mutex<Map<u64, Vec<AuditRecord>>> {
+    std.sync.Mutex.new(Map.new())
+}
+
+/// Deterministic offline append-only `AuditStore` keyed by `tenant_id`.
+pub layer AuditStore.Memory: AuditStore {
+    let chains: std.sync.Mutex<Map<u64, Vec<AuditRecord>>> = make_audit_store_mutex()
+
+    fn append_chained(
+        tenant_id: orvexa.domain.TenantId,
+        case_id: orvexa.domain.CaseId,
+        clinician_id: Option<orvexa.domain.ClinicianId>,
+        timestamp_ns: orvexa.domain.EpochNs,
+        kind: orvexa.domain.AuditEventKind,
+        payload_hash: orvexa.domain.HashDigest,
+    ) -> AuditRecord fails { AuditError } {
+        let tid_u64: u64 = tenant_id.id()
+        chains.with { mut m =>
+            let existing: Vec<AuditRecord> = match m.get_view(tid_u64) {
+                .Some(xs) => xs.to_owned(),
+                .None => [],
+            }
+            let next_seq_u64: u64 = existing.len() + 1u64
+            let .Some(seq) = orvexa.domain.NonZeroId.check(next_seq_u64) else {
+                fail .BackendFailed
+            }
+            let prev_hash: orvexa.domain.HashDigest = if existing.is_empty() {
+                orvexa.domain.HashDigest.genesis()
+            } else {
+                existing[existing.len() - 1u64].entry_hash.clone()
+            }
+            let entry_hash = compute_entry_hash(
+                prev_hash,
+                seq,
+                timestamp_ns,
+                tenant_id,
+                case_id,
+                clinician_id,
+                kind,
+                payload_hash,
+            )?
+            let rec = AuditRecord {
+                seq,
+                tenant_id,
+                case_id,
+                clinician_id,
+                timestamp_ns,
+                kind,
+                payload_hash: payload_hash.clone(),
+                prev_hash,
+                entry_hash,
+            }
+            existing.push(rec.clone())
+            m.insert(tid_u64, existing)
+            rec
+        }
+    }
+
+    fn list_for_tenant(tenant_id: orvexa.domain.TenantId) -> Vec<AuditRecord> {
+        let tid_u64: u64 = tenant_id.id()
+        chains.with { mut m =>
+            match m.get_view(tid_u64) {
+                .Some(xs) => xs.to_owned(),
+                .None => [],
+            }
+        }
+    }
+
+    fn head_for_tenant(tenant_id: orvexa.domain.TenantId) -> (u64, orvexa.domain.HashDigest) {
+        let tid_u64: u64 = tenant_id.id()
+        chains.with { mut m =>
+            match m.get_view(tid_u64) {
+                .Some(xs) => {
+                    if xs.is_empty() {
+                        (0u64, orvexa.domain.HashDigest.genesis())
+                    } else {
+                        let last = xs[xs.len() - 1u64]
+                        let seq_u64: u64 = last.seq
+                        (seq_u64, last.entry_hash.clone())
+                    }
+                },
+                .None => (0u64, orvexa.domain.HashDigest.genesis()),
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PostgreSQL (`sql.Db`) AuditStore
+// ---------------------------------------------------------------------------
+
+priv fn event_kind_json(kind: orvexa.domain.AuditEventKind) -> str {
+    std.json.encode(kind)
+}
+
+priv fn decode_event_kind_json(raw: view str) -> orvexa.domain.AuditEventKind fails { AuditError } {
+    try {
+        std.json.decode<orvexa.domain.AuditEventKind>(raw.to_owned())?
+    } catch {
+        _err => fail .BackendFailed,
+    }
+}
+
+/// PostgreSQL append-only `AuditStore` writing to `audit_log` inside `sql.tx_write`.
+pub layer AuditStore.Pg: AuditStore needs { sql.Db } {
+    fn append_chained(
+        tenant_id: orvexa.domain.TenantId,
+        case_id: orvexa.domain.CaseId,
+        clinician_id: Option<orvexa.domain.ClinicianId>,
+        timestamp_ns: orvexa.domain.EpochNs,
+        kind: orvexa.domain.AuditEventKind,
+        payload_hash: orvexa.domain.HashDigest,
+    ) -> AuditRecord fails { AuditError } {
+        let tid_i64: i64 = tenant_id.id().to_i64()
+        let cid_i64: i64 = case_id.id().to_i64()
+        let ts_i64: i64 = timestamp_ns.to_i64()
+        let clin_opt: Option<i64> = match clinician_id {
+            .Some(c) => .Some(c.id().to_i64()),
+            .None => .None,
+        }
+        let kind_str = event_kind_json(kind)
+
+        let rec = try {
+            sql.tx_write { mut tx =>
+                let hb = sql.begin(1u64, 96u64)
+                hb.lit("SELECT seq, entry_hash FROM audit_log WHERE tenant_id = ")
+                hb.val(tid_i64)
+                hb.lit(" ORDER BY seq DESC LIMIT 1")
+                let (hsql, hparams) = hb.finish().build(.Postgres)?
+                let hout = sql.Db.run(.In(tx.id()), .Query, hsql, hparams.view_of(), 0u64)?
+                let (prev_seq, prev_hash) = match move hout {
+                    .Rows { rows } => {
+                        if rows.items.is_empty() {
+                            (0u64, orvexa.domain.HashDigest.genesis())
+                        } else {
+                            let row = rows.items[0]
+                            let .Some(s_i) = row.vals[0].as_i64() else { fail sql.Error.Decode }
+                            let .Some(h_s) = row.vals[1].as_str() else { fail sql.Error.Decode }
+                            let .Some(hd) = orvexa.domain.HashDigest.check(h_s.to_owned()) else { fail sql.Error.Decode }
+                            (s_i.to_u64(), hd)
+                        }
+                    },
+                    .Exec { .. } => fail sql.Error.Decode,
+                }
+                let next_seq_u64 = prev_seq + 1u64
+                let .Some(seq) = orvexa.domain.NonZeroId.check(next_seq_u64) else {
+                    fail sql.Error.Decode
+                }
+                let entry_hash = match (try compute_entry_hash(
+                    prev_hash,
+                    seq,
+                    timestamp_ns,
+                    tenant_id,
+                    case_id,
+                    clinician_id,
+                    kind,
+                    payload_hash,
+                )) {
+                    .Ok(h) => h,
+                    .Err(_) => fail sql.Error.Internal,
+                }
+
+                let ib = sql.begin(9u64, 192u64)
+                ib.lit("INSERT INTO audit_log (tenant_id, seq, case_id, clinician_id, timestamp_ns, event_kind, payload_hash, prev_hash, entry_hash) VALUES (")
+                ib.val(tid_i64)
+                ib.lit(", ")
+                ib.val(next_seq_u64.to_i64())
+                ib.lit(", ")
+                ib.val(cid_i64)
+                ib.lit(", ")
+                ib.val(clin_opt)
+                ib.lit(", ")
+                ib.val(ts_i64)
+                ib.lit(", ")
+                ib.val(kind_str)
+                ib.lit(", ")
+                ib.val(payload_hash.as_str().to_owned())
+                ib.lit(", ")
+                ib.val(prev_hash.as_str().to_owned())
+                ib.lit(", ")
+                ib.val(entry_hash.as_str().to_owned())
+                ib.lit(")")
+                let _ = tx.exec(ib.finish())?
+
+                AuditRecord {
+                    seq,
+                    tenant_id,
+                    case_id,
+                    clinician_id,
+                    timestamp_ns,
+                    kind,
+                    payload_hash: payload_hash.clone(),
+                    prev_hash,
+                    entry_hash,
+                }
+            }?
+        } catch {
+            _err => fail .BackendFailed,
+        }
+        rec
+    }
+
+    fn list_for_tenant(tenant_id: orvexa.domain.TenantId) -> Vec<AuditRecord> fails { AuditError } {
+        let tid_i64: i64 = tenant_id.id().to_i64()
+        let qb = sql.begin(1u64, 128u64)
+        qb.lit("SELECT seq, case_id, clinician_id, timestamp_ns, event_kind, payload_hash, prev_hash, entry_hash FROM audit_log WHERE tenant_id = ")
+        qb.val(tid_i64)
+        qb.lit(" ORDER BY seq ASC")
+        let rows = try {
+            let (qsql, qparams) = qb.finish().build(.Postgres)?
+            match sql.Db.run(.Auto, .Query, qsql, qparams.view_of(), 0u64)? {
+                .Rows { rows } => move rows,
+                .Exec { .. } => fail sql.Error.Decode,
+            }
+        } catch {
+            _err => fail .BackendFailed,
+        }
+        let out: Vec<AuditRecord> = Vec.with_capacity(rows.items.len())
+        for item in rows.items {
+            if item.vals.len() < 8u64 {
+                fail .BackendFailed
+            }
+            let .Some(seq_i) = item.vals[0].as_i64() else { fail .BackendFailed }
+            let .Some(cid_i) = item.vals[1].as_i64() else { fail .BackendFailed }
+            let .Some(ts_i) = item.vals[3].as_i64() else { fail .BackendFailed }
+            let .Some(kind_s) = item.vals[4].as_str() else { fail .BackendFailed }
+            let .Some(ph_s) = item.vals[5].as_str() else { fail .BackendFailed }
+            let .Some(prev_s) = item.vals[6].as_str() else { fail .BackendFailed }
+            let .Some(entry_s) = item.vals[7].as_str() else { fail .BackendFailed }
+
+            let .Some(seq) = orvexa.domain.NonZeroId.check(seq_i.to_u64()) else { fail .BackendFailed }
+            let .Some(cid_nz) = orvexa.domain.NonZeroId.check(cid_i.to_u64()) else { fail .BackendFailed }
+            let .Some(ts_ns) = orvexa.domain.EpochNs.check(ts_i.to_u64()) else { fail .BackendFailed }
+            let clin_opt: Option<orvexa.domain.ClinicianId> = if item.vals[2].is_null() {
+                .None
+            } else {
+                let .Some(cl_i) = item.vals[2].as_i64() else { fail .BackendFailed }
+                let .Some(cl_nz) = orvexa.domain.NonZeroId.check(cl_i.to_u64()) else { fail .BackendFailed }
+                .Some(orvexa.domain.ClinicianId.new(cl_nz))
+            }
+            let kind = decode_event_kind_json(kind_s)?
+            let .Some(ph) = orvexa.domain.HashDigest.check(ph_s.to_owned()) else { fail .BackendFailed }
+            let .Some(prev) = orvexa.domain.HashDigest.check(prev_s.to_owned()) else { fail .BackendFailed }
+            let .Some(entry) = orvexa.domain.HashDigest.check(entry_s.to_owned()) else { fail .BackendFailed }
+
+            out.push(AuditRecord {
+                seq,
+                tenant_id,
+                case_id: orvexa.domain.CaseId.new(cid_nz),
+                clinician_id: clin_opt,
+                timestamp_ns: ts_ns,
+                kind,
+                payload_hash: ph,
+                prev_hash: prev,
+                entry_hash: entry,
+            })
+        }
+        out
+    }
+
+    fn head_for_tenant(tenant_id: orvexa.domain.TenantId) -> (u64, orvexa.domain.HashDigest) fails { AuditError } {
+        let tid_i64: i64 = tenant_id.id().to_i64()
+        let qb = sql.begin(1u64, 96u64)
+        qb.lit("SELECT seq, entry_hash FROM audit_log WHERE tenant_id = ")
+        qb.val(tid_i64)
+        qb.lit(" ORDER BY seq DESC LIMIT 1")
+        let rows = try {
+            let (qsql, qparams) = qb.finish().build(.Postgres)?
+            match sql.Db.run(.Auto, .Query, qsql, qparams.view_of(), 0u64)? {
+                .Rows { rows } => move rows,
+                .Exec { .. } => fail sql.Error.Decode,
+            }
+        } catch {
+            _err => fail .BackendFailed,
+        }
+        if rows.items.is_empty() {
+            return (0u64, orvexa.domain.HashDigest.genesis())
+        }
+        let row = rows.items[0]
+        let .Some(seq_i) = row.vals[0].as_i64() else { fail .BackendFailed }
+        let .Some(h_s) = row.vals[1].as_str() else { fail .BackendFailed }
+        let .Some(hd) = orvexa.domain.HashDigest.check(h_s.to_owned()) else { fail .BackendFailed }
+        (seq_i.to_u64(), hd)
+    }
+}
