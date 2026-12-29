@@ -1,0 +1,60 @@
+namespace orvexa.obs
+
+// OpenTelemetry (pkg/otel) trace projection of the pipeline audit chain.
+//
+// Every pipeline stage already writes a PHI-free, hash-chained audit entry with an opaque case
+// id, sequence number, timestamp and stage kind. `spans_from_audit` projects those entries into
+// OTLP spans (one root span per stage) carrying only those opaque identifiers: no complaint,
+// patient id, vitals, assessment text or signature material is attached. The projection is a
+// pure function, so it is deterministic in tests and can be exported through any OTLP sink.
+//
+// Honest scope: these are post-hoc stage spans derived from the audit chain, not live
+// in-function timers, and no OTLP/HTTP transport is wired in this build (see DECISIONS.md).
+
+pub fn stage_span_name(kind: orvexa.domain.AuditKind) -> str {
+    match kind {
+        .CaseOpened { .. } => "case.opened",
+        .Routed { .. } => "agent.routed",
+        .RetrievalStarted { .. } => "knowledge.retrieve",
+        .RetrievalFailed { .. } => "knowledge.retrieval_failed",
+        .AssessmentSynthesized { .. } => "assessment.synthesized",
+        .ReviewOpened { .. } => "review.opened",
+        .Returned { .. } => "case.returned",
+        .Signed { .. } => "clinician.signed",
+        .Released { .. } => "assessment.released",
+        .Rejected { .. } => "case.rejected",
+        .CaseFailed { .. } => "case.failed",
+    }
+}
+
+/// Project one tenant's audit entries into OTLP spans. Attributes are opaque ids only.
+pub fn spans_from_audit(tenant: orvexa.domain.TenantId, entries: Vec<orvexa.audit.AuditEntry>) -> Vec<otel.SpanData> {
+    let tracer = otel.Tracer.seeded(otel.TracerConfig {
+        scope: otel.Scope { name: "orvexa.pipeline", version: "0.1.0" },
+        sampler: otel.Sampler.always_on(),
+    }, 0x4f5256455841u64)
+    let out: Vec<otel.SpanData> = []
+    let tenant_raw = orvexa.domain.TenantId.raw(tenant)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let at_secs: u64 = e.at
+        let start_ns: u64 = at_secs * 1_000_000_000u64
+        let end_ns: u64 = start_ns + 1_000_000u64
+        let case_raw = orvexa.domain.CaseId.raw(orvexa.domain.AuditKind.case_id(e.kind))
+        let span = tracer.start_root(stage_span_name(e.kind), start_ns)
+        span.set_str("orvexa.tenant.id", "${tenant_raw}")
+        span.set_str("orvexa.case.id", "${case_raw}")
+        span.set_int("orvexa.audit.seq", orvexa.domain.AuditSeq.raw(e.seq).to_i64())
+        span.set_str("orvexa.audit.kind", orvexa.domain.AuditKind.code(e.kind))
+        if span.finish(end_ns) is .Some(done) {
+            out.push(done)
+        }
+    }
+    out
+}
+
+/// OTLP/JSON encoding of the projected spans (service name only; no sensitive resource data).
+pub fn encode_trace_json(tenant: orvexa.domain.TenantId, entries: Vec<orvexa.audit.AuditEntry>) -> str {
+    let spans = spans_from_audit(tenant, entries)
+    otel.encode_spans_json(otel.Resource.with_service_name("orvexa"), spans.view_of())
+}

@@ -1,0 +1,55 @@
+namespace orvexa.tests.obs
+
+fn fixed_kb() -> orvexa.effects.ExternalResponse {
+    let body = std.json.encode(orvexa.knowledge.SourceReply {
+        items: [
+            orvexa.knowledge.CitationWire { reference: "PMID:9001", title: "Scripted evidence item" },
+        ],
+    })
+    orvexa.effects.ExternalResponse { status: 200u64, body }
+}
+
+test "otel spans cover every pipeline stage with opaque ids and no PHI" {
+    provide {
+        orvexa.effects.Db.Memory,
+        orvexa.effects.Clock.Fixed(orvexa.tests.pipeline.ts()),
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Memory,
+        orvexa.effects.HttpCall.Fixed(fixed_kb()),
+        orvexa.effects.Rand.Fixed(7u64),
+        orvexa.effects.Env.Empty,
+    } {
+        let tenant = orvexa.pipeline.provision_tenant("obs-clinic", "Obs Clinic", "obs-tenant-key-0123456789", orvexa.tests.pipeline.ts())?
+        let scope = orvexa.store.TenantScope.of_verified(tenant.id)
+        let sentinel = "OBS-PHI-SENTINEL-77c1"
+        let intake = orvexa.tests.pipeline.intake("${sentinel} chest tightness", .None)
+        let sub = orvexa.pipeline.submit_case(scope, intake)?
+        assert !sub.replayed
+
+        let entries = orvexa.effects.AuditSink.entries(tenant.id)
+        assert entries.len() == 5u64
+        let spans = orvexa.obs.spans_from_audit(tenant.id, entries)
+        assert spans.len() == 5u64
+
+        let json = orvexa.obs.encode_trace_json(tenant.id, orvexa.effects.AuditSink.entries(tenant.id))
+        assert json.contains("orvexa.pipeline")
+        assert json.contains("case.opened")
+        assert json.contains("agent.routed")
+        assert json.contains("knowledge.retrieve")
+        assert json.contains("assessment.synthesized")
+        assert json.contains("review.opened")
+        assert json.contains("orvexa.case.id")
+        assert json.contains("orvexa.tenant.id")
+        assert json.contains("orvexa.audit.seq")
+        // PHI-free: neither the complaint sentinel nor free text appears in any span attribute.
+        assert !json.contains(sentinel)
+        assert !json.contains("chest tightness")
+        // Every span name is a known stage label.
+        for i in 0..spans.len() {
+            let name = spans[i].name.clone()
+            assert name.starts_with("case.") || name.starts_with("agent.") || name.starts_with("knowledge.")
+                || name.starts_with("assessment.") || name.starts_with("review.") || name.starts_with("clinician.")
+        }
+    }
+}
+
