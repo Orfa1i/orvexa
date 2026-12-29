@@ -139,6 +139,10 @@ pub fn CaseLifecycle.transition(
 
     let TransitionPayload { agent, assessment, signature } = move payload
 
+    if from is .Signed && (assessment.is_some() || signature.is_some()) {
+        fail .ImmutableAfterSign
+    }
+
     let next_agent: Option<AgentLabel> = match (lc.assigned_agent, agent) {
         (.Some(existing), .Some(incoming)) => {
             if from is .Routed || existing != incoming {

@@ -258,8 +258,33 @@ test "AssessmentState airlock forbids Released without clinician signature and p
         .transition(.Signed, signature: .Some(sig))?
     assert lc_retried.state == .Signed
 
-    // Sign and release cleanly
+    // Sign and verify immutability of assessment & signature before and after release
     let lc6 = lc5.transition(.Signed, signature: .Some(sig))?
+    let edited_after_sign = make_stub_assessment(tid, cid)
+    let bad_edit_on_release = try {
+        let _ = lc6.clone().transition(.Released, assessment: .Some(move edited_after_sign))?
+        false
+    } catch {
+        DomainError.ImmutableAfterSign => true,
+        other => fail other,
+    }
+    assert bad_edit_on_release
+
+    let forged_sig = SignatureRecord {
+        signature_id: SignatureId.new(NonZeroId(999)),
+        clinician_id: ClinicianId.new(NonZeroId(8)),
+        signed_at_ns: EpochNs(1_700_000_000_000_000_500),
+        decision: .Accepted,
+    }
+    let bad_sig_on_release = try {
+        let _ = lc6.clone().transition(.Released, signature: .Some(forged_sig))?
+        false
+    } catch {
+        DomainError.ImmutableAfterSign => true,
+        other => fail other,
+    }
+    assert bad_sig_on_release
+
     let lc7 = lc6.transition(.Released)?
     assert lc7.state == .Released
 
