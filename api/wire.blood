@@ -1,0 +1,472 @@
+namespace orvexa.api
+
+// JSON wire types and boundary conversions for the HTTP API.
+//
+// Wire structs carry raw scalars because JSON has no refined types. Every request is
+// validated and converted into domain types (and `TenantScope`) before it reaches the
+// pipeline; every response is built from domain values. No wire type ever carries an API
+// key, a key digest, a raw model payload or free-form internal error detail.
+
+pub const DISCLAIMER: str = "For clinician review only; not a diagnosis."
+
+// ---------------------------------------------------------------- responses
+
+@derive(std.Json, Eq, Show)
+pub struct VitalsDto {
+    pub heart_rate: Option<u64>,
+    pub systolic: Option<u64>,
+    pub diastolic: Option<u64>,
+    pub temperature_deci_c: Option<u64>,
+    pub respiratory_rate: Option<u64>,
+    pub oxygen_saturation: Option<u64>,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CitationDto {
+    pub id: u64,
+    pub source: str,
+    pub reference: str,
+    pub title: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AssessmentDto {
+    pub id: u64,
+    pub agent: u64,
+    pub specialty: str,
+    pub specialty_label: str,
+    pub summary: str,
+    pub differential: Vec<str>,
+    pub plan: Vec<str>,
+    pub citations: Vec<CitationDto>,
+    pub confidence: str,
+    pub sources_failed: Vec<str>,
+    pub model_name: str,
+    pub requires_clinician_review: bool,
+    pub disclaimer: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SignatureDto {
+    pub clinician: u64,
+    pub signed_at: u64,
+    pub assessment_digest_hi: u64,
+    pub assessment_digest_lo: u64,
+    pub attestation_hi: u64,
+    pub attestation_lo: u64,
+    pub valid: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CaseDto {
+    pub id: u64,
+    pub tenant: u64,
+    pub patient_id: u64,
+    pub age_months: u64,
+    pub sex: str,
+    pub ordering_clinician: u64,
+    pub complaint: str,
+    pub vitals: VitalsDto,
+    pub phase: str,
+    pub agent: Option<u64>,
+    pub agent_label: Option<str>,
+    pub revision: u64,
+    pub assessment: Option<AssessmentDto>,
+    pub signature: Option<SignatureDto>,
+    pub released: bool,
+    pub requires_clinician_review: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CaseEnvelope {
+    pub case: CaseDto,
+    pub replayed: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CaseListDto {
+    pub cases: Vec<CaseDto>,
+    pub next: Option<u64>,
+    pub total: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TenantDto {
+    pub id: u64,
+    pub slug: str,
+    pub display_name: str,
+    pub created_at: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AuditEntryDto {
+    pub seq: u64,
+    pub at: u64,
+    pub kind: str,
+    pub case_id: u64,
+    pub prev_hi: u64,
+    pub prev_lo: u64,
+    pub hash_hi: u64,
+    pub hash_lo: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AuditDto {
+    pub entries: Vec<AuditEntryDto>,
+    pub count: u64,
+    pub chain_valid: bool,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HealthDto {
+    pub status: str,
+    pub service: str,
+    pub version: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SpecialistDto {
+    pub specialty: str,
+    pub label: str,
+    pub agent_id: u64,
+}
+
+// ---------------------------------------------------------------- requests
+
+@derive(std.Json, Eq, Show)
+pub struct TenantRequest {
+    pub slug: str,
+    pub display_name: str,
+    pub api_key: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CreateCaseRequest {
+    pub patient_id: u64,
+    pub age_months: u64,
+    pub sex: str,
+    pub ordering_clinician: u64,
+    pub complaint: str,
+    pub heart_rate: Option<u64> = .None,
+    pub systolic: Option<u64> = .None,
+    pub diastolic: Option<u64> = .None,
+    pub temperature_deci_c: Option<u64> = .None,
+    pub respiratory_rate: Option<u64> = .None,
+    pub oxygen_saturation: Option<u64> = .None,
+    pub idempotency_key: Option<str> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClinicianRequest {
+    pub clinician_id: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ReviseRequest {
+    pub summary: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RejectRequest {
+    pub reason: str,
+}
+
+// ---------------------------------------------------------------- conversions
+
+pub fn sex_code(s: orvexa.domain.Sex) -> str {
+    match s {
+        .Female => "female",
+        .Male => "male",
+        .Other => "other",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn parse_sex(code: str) -> Option<orvexa.domain.Sex> {
+    if code == "female" { .Some(.Female) }
+    else if code == "male" { .Some(.Male) }
+    else if code == "other" { .Some(.Other) }
+    else if code == "unknown" { .Some(.Unknown) }
+    else { .None }
+}
+
+pub fn phase_code(p: orvexa.domain.AssessmentPhase) -> str {
+    match p {
+        .Draft => "draft"
+        .Routed => "routed"
+        .Retrieving => "retrieving"
+        .Synthesized => "synthesized"
+        .InReview => "in_review"
+        .Returned => "returned"
+        .Signed => "signed"
+        .Released => "released"
+        .Rejected => "rejected"
+        .Failed => "failed"
+    }
+}
+
+pub fn parse_reject_reason(code: str) -> Option<orvexa.domain.RejectReason> {
+    if code == "insufficient_evidence" { .Some(.InsufficientEvidence) }
+    else if code == "unsafe_recommendation" { .Some(.UnsafeRecommendation) }
+    else if code == "out_of_scope" { .Some(.OutOfScope) }
+    else if code == "duplicate" { .Some(.Duplicate) }
+    else if code == "other" { .Some(.Other) }
+    else { .None }
+}
+
+fn opt_hr(x: Option<orvexa.domain.HeartRateBpm>) -> Option<u64> {
+    match x { .Some(v) => .Some(v), .None => .None }
+}
+fn opt_sys(x: Option<orvexa.domain.SystolicMmhg>) -> Option<u64> {
+    match x { .Some(v) => .Some(v), .None => .None }
+}
+fn opt_dia(x: Option<orvexa.domain.DiastolicMmhg>) -> Option<u64> {
+    match x { .Some(v) => .Some(v), .None => .None }
+}
+fn opt_temp(x: Option<orvexa.domain.TemperatureDeciC>) -> Option<u64> {
+    match x { .Some(v) => .Some(v), .None => .None }
+}
+fn opt_rr(x: Option<orvexa.domain.RespiratoryRate>) -> Option<u64> {
+    match x { .Some(v) => .Some(v), .None => .None }
+}
+fn opt_spo2(x: Option<orvexa.domain.OxygenSaturation>) -> Option<u64> {
+    match x { .Some(v) => .Some(v), .None => .None }
+}
+
+pub fn vitals_of(v: orvexa.domain.Vitals) -> VitalsDto {
+    VitalsDto {
+        heart_rate: opt_hr(v.heart_rate),
+        systolic: opt_sys(v.systolic),
+        diastolic: opt_dia(v.diastolic),
+        temperature_deci_c: opt_temp(v.temperature),
+        respiratory_rate: opt_rr(v.respiratory_rate),
+        oxygen_saturation: opt_spo2(v.oxygen_saturation),
+    }
+}
+
+fn apply_hr(v: orvexa.domain.Vitals, x: Option<u64>) -> Option<orvexa.domain.Vitals> {
+    match x {
+         .None => .Some(v.clone()),
+        .Some(n) => orvexa.domain.Vitals.with_heart_rate(v, n),
+    }
+}
+fn apply_sys(v: orvexa.domain.Vitals, x: Option<u64>) -> Option<orvexa.domain.Vitals> {
+    match x {
+         .None => .Some(v.clone()),
+        .Some(n) => orvexa.domain.Vitals.with_systolic(v, n),
+    }
+}
+fn apply_dia(v: orvexa.domain.Vitals, x: Option<u64>) -> Option<orvexa.domain.Vitals> {
+    match x {
+         .None => .Some(v.clone()),
+        .Some(n) => orvexa.domain.Vitals.with_diastolic(v, n),
+    }
+}
+fn apply_temp(v: orvexa.domain.Vitals, x: Option<u64>) -> Option<orvexa.domain.Vitals> {
+    match x {
+         .None => .Some(v.clone()),
+        .Some(n) => orvexa.domain.Vitals.with_temperature_deci_c(v, n),
+    }
+}
+fn apply_rr(v: orvexa.domain.Vitals, x: Option<u64>) -> Option<orvexa.domain.Vitals> {
+    match x {
+         .None => .Some(v.clone()),
+        .Some(n) => orvexa.domain.Vitals.with_respiratory_rate(v, n),
+    }
+}
+fn apply_spo2(v: orvexa.domain.Vitals, x: Option<u64>) -> Option<orvexa.domain.Vitals> {
+    match x {
+         .None => .Some(v.clone()),
+        .Some(n) => orvexa.domain.Vitals.with_oxygen_saturation(v, n),
+    }
+}
+
+/// Validate and build the vitals; any out-of-range value rejects the whole intake.
+pub fn vitals_from_request(req: CreateCaseRequest) -> Option<orvexa.domain.Vitals> {
+    let v = orvexa.domain.Vitals.empty()
+    let v = match apply_hr(v, req.heart_rate) { .Some(x) => x, .None => return .None }
+    let v = match apply_sys(v, req.systolic) { .Some(x) => x, .None => return .None }
+    let v = match apply_dia(v, req.diastolic) { .Some(x) => x, .None => return .None }
+    let v = match apply_temp(v, req.temperature_deci_c) { .Some(x) => x, .None => return .None }
+    let v = match apply_rr(v, req.respiratory_rate) { .Some(x) => x, .None => return .None }
+    let v = match apply_spo2(v, req.oxygen_saturation) { .Some(x) => x, .None => return .None }
+    .Some(v)
+}
+
+/// Validate a case intake request into the pipeline's domain input.
+pub fn intake_from_request(req: CreateCaseRequest) -> Option<orvexa.pipeline.CaseIntake> {
+    let patient_id = match (orvexa.domain.PatientId.from_raw(req.patient_id)) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let clinician = match (orvexa.domain.ClinicianId.from_raw(req.ordering_clinician)) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let sex = match (parse_sex(req.sex)) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let patient = match (orvexa.domain.Patient.from_raw(req.patient_id, req.age_months, sex)) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if patient.id != patient_id { return .None }
+    let complaint_len = req.complaint.len()
+    if complaint_len == 0 || complaint_len > 2_000 { return .None }
+    let vitals = match (vitals_from_request(req.clone())) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let idem: Option<orvexa.domain.IdempotencyKey> = match req.idempotency_key {
+        .None => .None,
+        .Some(raw) => match (orvexa.domain.IdempotencyKey.parse(raw)) {
+            .Some(k) => .Some(k),
+            .None => return .None,
+        },
+    }
+    .Some(orvexa.pipeline.CaseIntake {
+        patient,
+        ordering_clinician: clinician,
+        complaint: req.complaint.clone(),
+        vitals,
+        idem_key: idem,
+    })
+}
+
+pub fn citation_dto(c: orvexa.domain.Citation) -> CitationDto {
+    CitationDto {
+        id: c.id.raw(),
+        source: orvexa.domain.KnowledgeSource.code(c.source),
+        reference: c.reference.clone(),
+        title: c.title.clone(),
+    }
+}
+
+pub fn assessment_dto(a: orvexa.domain.Assessment) -> AssessmentDto {
+    let citations: Vec<CitationDto> = []
+    for i in 0..a.citations.len() {
+        citations.push(citation_dto(a.citations[i].clone()))
+    }
+    let failed: Vec<str> = []
+    for i in 0..a.sources_failed.len() {
+        failed.push(orvexa.domain.KnowledgeSource.code(a.sources_failed[i]))
+    }
+    AssessmentDto {
+        id: a.id.raw(),
+        agent: a.agent.raw(),
+        specialty: orvexa.domain.Specialty.code(a.specialty),
+        specialty_label: orvexa.domain.Specialty.agent_label(a.specialty),
+        summary: a.summary.clone(),
+        differential: a.differential.clone(),
+        plan: a.plan.clone(),
+        citations,
+        confidence: orvexa.domain.ConfidenceBand.code(a.confidence),
+        sources_failed: failed,
+        model_name: a.model_name.clone(),
+        requires_clinician_review: true,
+        disclaimer: DISCLAIMER,
+    }
+}
+
+pub fn signature_dto(sig: orvexa.domain.Signature) -> SignatureDto {
+    let signed_at: u64 = sig.signed_at
+    SignatureDto {
+        clinician: sig.clinician.raw(),
+        signed_at,
+        assessment_digest_hi: sig.assessment_digest.hi,
+        assessment_digest_lo: sig.assessment_digest.lo,
+        attestation_hi: sig.attestation.hi,
+        attestation_lo: sig.attestation.lo,
+        valid: orvexa.domain.Signature.valid(sig),
+    }
+}
+
+pub fn case_dto(rec: orvexa.domain.CaseRecord) -> CaseDto {
+    let agent_opt = orvexa.domain.AssessmentState.agent(rec.state)
+    let agent_raw: Option<u64> = match agent_opt {
+        .Some(a) => .Some(a.raw()),
+        .None => .None,
+    }
+    let agent_label: Option<str> = match agent_opt {
+        .Some(a) => match (orvexa.domain.Specialty.from_agent_id(a)) {
+            .Some(sp) => .Some(orvexa.domain.Specialty.agent_label(sp)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let assessment_wire: Option<AssessmentDto> = match rec.assessment {
+        .Some(a) => .Some(assessment_dto(a)),
+        .None => .None,
+    }
+    let signature_wire: Option<SignatureDto> = match (orvexa.domain.AssessmentState.signature_of(rec.state)) {
+        .Some(s) => .Some(signature_dto(s)),
+        .None => .None,
+    }
+    let age: u64 = rec.patient.age_months
+    let created: u64 = rec.created_at
+    let updated: u64 = rec.updated_at
+    CaseDto {
+        id: rec.id.raw(),
+        tenant: rec.tenant.raw(),
+        patient_id: rec.patient.id.raw(),
+        age_months: age,
+        sex: sex_code(rec.patient.sex),
+        ordering_clinician: rec.ordering_clinician.raw(),
+        complaint: rec.complaint.clone(),
+        vitals: vitals_of(rec.vitals),
+        phase: phase_code(orvexa.domain.AssessmentState.phase(rec.state)),
+        agent: agent_raw,
+        agent_label,
+        revision: orvexa.domain.AssessmentState.revision_of(rec.state),
+        assessment: assessment_wire,
+        signature: signature_wire,
+        released: orvexa.domain.AssessmentState.is_released(rec.state),
+        requires_clinician_review: !orvexa.domain.AssessmentState.is_released(rec.state),
+        created_at: created,
+        updated_at: updated,
+    }
+}
+
+pub fn case_envelope(sub: orvexa.pipeline.Submission) -> CaseEnvelope {
+    CaseEnvelope { case: case_dto(sub.record), replayed: sub.replayed }
+}
+
+pub fn case_list(page: orvexa.domain.PageResult) -> CaseListDto {
+    let cases: Vec<CaseDto> = []
+    for i in 0..page.cases.len() {
+        cases.push(case_dto(page.cases[i].clone()))
+    }
+    let next_raw: Option<u64> = match page.next {
+        .Some(c) => .Some(c.raw()),
+        .None => .None,
+    }
+    CaseListDto { cases, next: next_raw, total: page.total }
+}
+
+pub fn tenant_dto(t: orvexa.domain.TenantRecord) -> TenantDto {
+    let created: u64 = t.created_at
+    TenantDto {
+        id: t.id.raw(),
+        slug: orvexa.domain.TenantSlug.text(t.slug),
+        display_name: t.display_name.clone(),
+        created_at: created,
+    }
+}
+
+pub fn audit_entry_dto(e: orvexa.audit.AuditEntry) -> AuditEntryDto {
+    let at: u64 = e.at
+    AuditEntryDto {
+        seq: e.seq.raw(),
+        at,
+        kind: orvexa.domain.AuditKind.code(e.kind),
+        case_id: orvexa.domain.AuditKind.case_id(e.kind).raw(),
+        prev_hi: e.prev.hi,
+        prev_lo: e.prev.lo,
+        hash_hi: e.hash.hi,
+        hash_lo: e.hash.lo,
+    }
+}
+

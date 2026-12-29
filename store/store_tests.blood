@@ -1,0 +1,92 @@
+namespace orvexa.tests.store
+
+// Phase 4 gate tests:
+//   - a property test generates tenant pairs and tries cross-tenant reads/updates through the
+//     tenant-scoped Db interface; no leak is ever found.
+//   - the "deliberately wrong query" cannot be written as `Db.get_case(raw_id, case_id)`:
+//     every Db read requires a `TenantScope`, whose private `tenant` field can only be minted
+//     by `TenantScope.of_verified`. This is a compile-time guarantee, documented in DECISIONS.md.
+//   - linear transaction handles must be committed or rolled back to be consumed.
+
+fn p(age_months: u64) -> orvexa.domain.Patient {
+    orvexa.domain.Patient.from_raw(1, age_months, .Female) ?? orvexa.domain.Patient {
+        id: orvexa.domain.PatientId.first(),
+        age_months: orvexa.domain.AgeMonths(0),
+        sex: .Unknown,
+    }
+}
+
+fn v() -> orvexa.domain.Vitals {
+    orvexa.domain.Vitals.checked(80, 120, 80, 370, 16, 98) ?? orvexa.domain.Vitals.empty()
+}
+
+test "property: generated tenant pairs never leak cases across scopes" {
+    provide { orvexa.effects.Db.Memory } {
+        verify.property(seed: 31, trials: 96) { mut t =>
+            let a_raw = 1 + t.uint_span(0, 24)
+            let b_raw = 1 + t.uint_span(0, 24)
+            if a_raw == b_raw { return true }
+            let a = orvexa.domain.TenantId.from_raw(a_raw) ?? orvexa.domain.TenantId.first()
+            let b = orvexa.domain.TenantId.from_raw(b_raw) ?? orvexa.domain.TenantId.first()
+            let scope_a = orvexa.store.TenantScope.of_verified(a)
+            let scope_b = orvexa.store.TenantScope.of_verified(b)
+            let id: orvexa.domain.CaseId = try {
+                orvexa.effects.Db.allocate_case_id()?
+            } catch { _ => return false }
+            let rec = orvexa.domain.new_case(
+                id,
+                a,
+                p(480),
+                orvexa.domain.ClinicianId.first(),
+                "generated cross-tenant probe",
+                v(),
+                orvexa.domain.Timestamp(1_700_000_000),
+            )
+            let _ = try {
+                orvexa.effects.Db.insert_case(scope_a, rec.clone())?
+            } catch { _ => return false }
+            // Cross-tenant read by id must not find the case.
+            let hidden: Option<orvexa.domain.CaseRecord> = try {
+                orvexa.effects.Db.get_case(scope_b, id)?
+            } catch { _ => return false }
+            if hidden is .Some(_) { return false }
+            // Cross-tenant list must not include the case or any foreign-tenant record.
+            let foreign: Vec<orvexa.domain.CaseRecord> = try {
+                orvexa.effects.Db.list_cases(scope_b)?
+            } catch { _ => return false }
+            for i in 0..foreign.len() {
+                if foreign[i].id == id { return false }
+                if foreign[i].tenant != b { return false }
+            }
+            // Cross-tenant update must be refused by the scope guard.
+            let update_refused: bool = try {
+                orvexa.effects.Db.update_case(scope_b, rec)?
+                false
+            } catch { _ => true }
+            if !update_refused { return false }
+            // The owning tenant still sees its case intact.
+            let own: Option<orvexa.domain.CaseRecord> = try {
+                orvexa.effects.Db.get_case(scope_a, id)?
+            } catch { _ => return false }
+            if own is .Some(found) {
+                found.id == id && found.tenant == a
+            } else {
+                false
+            }
+        }
+    }
+}
+
+test "linear transaction handle commits or rolls back exactly once" {
+    let tenant = orvexa.domain.TenantId.from_raw(4) ?? orvexa.domain.TenantId.first()
+    let scope = orvexa.store.TenantScope.of_verified(tenant)
+    let tx = orvexa.store.TxHandle.begin(scope, orvexa.domain.Timestamp(10))
+    assert orvexa.store.TenantScope.same(orvexa.store.TxHandle.scope(tx), scope)
+    let receipt = orvexa.store.TxHandle.commit(move tx, orvexa.domain.Timestamp(20))
+    assert receipt.outcome == .Committed
+    assert receipt.tenant == tenant
+    let tx2 = orvexa.store.TxHandle.begin(scope, orvexa.domain.Timestamp(30))
+    let receipt2 = orvexa.store.TxHandle.rollback(move tx2, orvexa.domain.Timestamp(40))
+    assert receipt2.outcome == .RolledBack
+    assert receipt2.tenant == tenant
+}

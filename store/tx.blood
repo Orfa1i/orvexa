@@ -1,0 +1,57 @@
+namespace orvexa.store
+
+// Linear transaction handles. A `TxHandle` carries the tenant scope a unit of work may touch.
+// It is `linear`: it cannot be dropped, so every path either commits or explicitly rolls back.
+// The live PostgreSQL adapter is expected to map this onto `pg.Conn.tx` (also linear); offline
+// tests and the in-memory store use this handle directly.
+
+@derive(Eq, Copy, Show)
+pub enum TxOutcome { Committed, RolledBack }
+
+@derive(Eq, Copy, Show)
+pub struct TxReceipt {
+    pub outcome: TxOutcome,
+    pub tenant: orvexa.domain.TenantId,
+    pub opened_at: orvexa.domain.Timestamp,
+    pub closed_at: orvexa.domain.Timestamp,
+}
+
+pub linear struct TxHandle {
+    scope: TenantScope,
+    opened_at: orvexa.domain.Timestamp,
+}
+
+pub fn TxHandle.begin(scope: TenantScope, at: orvexa.domain.Timestamp) -> TxHandle {
+    TxHandle { scope: scope.clone(), opened_at: at }
+}
+
+/// Read-only peek at the scope; does not consume the handle (the handle is still linear).
+pub fn TxHandle.scope(tx: TxHandle) -> TenantScope {
+    tx.scope
+}
+
+pub fn TxHandle.opened_at(tx: TxHandle) -> orvexa.domain.Timestamp {
+    tx.opened_at
+}
+
+/// Consumes the handle and records a commit.
+pub fn TxHandle.commit(move tx: TxHandle, at: orvexa.domain.Timestamp) -> TxReceipt {
+    let TxHandle { scope, opened_at } = move tx
+    TxReceipt {
+        outcome: .Committed,
+        tenant: TenantScope.tenant(scope),
+        opened_at,
+        closed_at: at,
+    }
+}
+
+/// Consumes the handle and records an explicit rollback (error paths must call this).
+pub fn TxHandle.rollback(move tx: TxHandle, at: orvexa.domain.Timestamp) -> TxReceipt {
+    let TxHandle { scope, opened_at } = move tx
+    TxReceipt {
+        outcome: .RolledBack,
+        tenant: TenantScope.tenant(scope),
+        opened_at,
+        closed_at: at,
+    }
+}

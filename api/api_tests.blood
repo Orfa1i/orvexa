@@ -1,0 +1,465 @@
+namespace orvexa.tests.api
+
+// Phase 8 gate tests: the whole HTTP API runs offline.
+//   - `OrvexaApi` is the only `http.App` in scope (so `http.Call.Loopback` is not needed here);
+//   - outbound knowledge/model calls use `HttpCall.Fixed` with a canned SourceReply, so
+//     retrieval succeeds for all three sources and model synthesis falls back deterministically;
+//   - storage is `Db.Memory`, time/random/audit/log/env are deterministic layers.
+//
+// The PHI test submits a case whose complaint contains a sentinel string, forces every error
+// path it can reach, and asserts that the sentinel appears in no response body and no log line.
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorDto {
+    pub code: str,
+    pub message: str,
+}
+
+const ADMIN_KEY: str = "admin-key-for-tests-0123456789"
+const KEY_A: str = "tenant-key-a-0123456789"
+const KEY_B: str = "tenant-key-b-9876543210"
+const PHI_SENTINEL: str = "SENTINEL-PHI-DO-NOT-LEAK-9f3a"
+
+fn fixed_kb() -> orvexa.effects.ExternalResponse {
+    let body = std.json.encode(orvexa.knowledge.SourceReply {
+        items: [
+            orvexa.knowledge.CitationWire { reference: "PMID:9001", title: "Scripted evidence item" },
+        ],
+    })
+    orvexa.effects.ExternalResponse { status: 200u64, body }
+}
+
+fn test_env() -> Vec<(orvexa.effects.EnvKey, str)> {
+    [(orvexa.effects.EnvKey.AdminKey, ADMIN_KEY)]
+}
+
+fn tenant_a() -> orvexa.api.TenantRequest {
+    orvexa.api.TenantRequest { slug: "clinic-a", display_name: "Clinic A", api_key: KEY_A }
+}
+
+fn tenant_b() -> orvexa.api.TenantRequest {
+    orvexa.api.TenantRequest { slug: "clinic-b", display_name: "Clinic B", api_key: KEY_B }
+}
+
+fn case_body(complaint: str) -> orvexa.api.CreateCaseRequest {
+    orvexa.api.CreateCaseRequest {
+        patient_id: 101,
+        age_months: 480,
+        sex: "female",
+        ordering_clinician: 10,
+        complaint: complaint.clone(),
+        heart_rate: .Some(88),
+        systolic: .Some(130),
+        diastolic: .Some(82),
+        temperature_deci_c: .Some(372),
+        respiratory_rate: .Some(18),
+        oxygen_saturation: .Some(96),
+        idempotency_key: .None,
+    }
+}
+
+fn post_json(path: str, token: str, req: orvexa.api.CreateCaseRequest) -> http.TestReq {
+    http.TestReq.post(path).bearer(token).json<orvexa.api.CreateCaseRequest>(req)
+}
+
+// ---------------------------------------------------------------- auth + health
+
+test "health and specialist catalogue are public; tenant routes require a valid API key" {
+    provide {
+        orvexa.api.OrvexaApi,
+        orvexa.effects.Db.Memory,
+        orvexa.effects.Clock.Fixed(orvexa.tests.pipeline.ts()),
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Memory,
+        orvexa.effects.HttpCall.Fixed(fixed_kb()),
+        orvexa.effects.Rand.Fixed(7u64),
+        orvexa.effects.Env.Values(test_env()),
+    } {
+        let health = http.call_req(http.TestReq.get("/healthz"))
+        assert health.status == 200u16
+        let h: orvexa.api.HealthDto = health.json<orvexa.api.HealthDto>()?
+        assert h.status == "ok" && h.service == "orvexa"
+
+        let specs = http.call_req(http.TestReq.get("/v1/specialists"))
+        assert specs.status == 200u16
+        let list: Vec<orvexa.api.SpecialistDto> = specs.json<Vec<orvexa.api.SpecialistDto>>()?
+        assert list.len() == 5
+        assert list[0].label == "Internal Medicine agent"
+        assert list[1].label == "Cardiology agent"
+        assert list[2].label == "Neurology agent"
+        assert list[3].label == "Paediatrics agent"
+        assert list[4].label == "Emergency Medicine agent"
+
+        // No token, malformed token and unknown token all get the same opaque 401.
+        for req in [
+            http.TestReq.get("/v1/cases"),
+            http.TestReq.get("/v1/cases").bearer("short"),
+            http.TestReq.get("/v1/cases").bearer("tenant-key-unknown-0123456789"),
+            http.TestReq.get("/v1/audit").bearer("tenant-key-unknown-0123456789"),
+        ] {
+            let r = http.call_req(req)
+            assert r.status == 401u16
+            let e: ErrorDto = r.json<ErrorDto>()?
+            assert e.code == "unauthorized"
+            assert e.message == "A valid tenant API key is required."
+        }
+
+        // Unknown route is a fixed 404; wrong method on a known path is 405 (not a crash).
+        let missing = http.call_req(http.TestReq.get("/v1/does-not-exist"))
+        assert missing.status == 404u16
+        let wrong_method = http.call_req(http.TestReq.delete("/v1/cases"))
+        assert wrong_method.status == 405u16
+
+        // Tenant provisioning requires the configured admin key.
+        let no_admin = http.call_req(http.TestReq.post("/v1/tenants").json<orvexa.api.TenantRequest>(tenant_a()))
+        assert no_admin.status == 401u16
+        let bad_admin = http.call_req(http.TestReq.post("/v1/tenants").bearer("wrong-admin-key-0123456789").json<orvexa.api.TenantRequest>(tenant_a()))
+        assert bad_admin.status == 401u16
+        let ok_admin = http.call_req(http.TestReq.post("/v1/tenants").bearer(ADMIN_KEY).json<orvexa.api.TenantRequest>(tenant_a()))
+        assert ok_admin.status == 201u16
+        let created: orvexa.api.TenantDto = ok_admin.json<orvexa.api.TenantDto>()?
+        assert created.id == 1u64 && created.slug == "clinic-a"
+        // The tenant response never echoes the API key or its digest.
+        let created_text = ok_admin.body_text()?
+        assert created_text.contains(KEY_A) == false
+        assert created_text.contains("key_digest") == false
+    }
+}
+
+// ---------------------------------------------------------------- full HTTP journey
+
+test "HTTP journey: provision, submit (idempotent), read, paginate, sign, release, audit" {
+    provide {
+        orvexa.api.OrvexaApi,
+        orvexa.effects.Db.Memory,
+        orvexa.effects.Clock.Fixed(orvexa.tests.pipeline.ts()),
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Memory,
+        orvexa.effects.HttpCall.Fixed(fixed_kb()),
+        orvexa.effects.Rand.Fixed(7u64),
+        orvexa.effects.Env.Values(test_env()),
+    } {
+        let created = http.call_req(http.TestReq.post("/v1/tenants").bearer(ADMIN_KEY).json<orvexa.api.TenantRequest>(tenant_a()))
+        assert created.status == 201u16
+
+        // Duplicate slug is refused with an opaque 409.
+        let dup = http.call_req(http.TestReq.post("/v1/tenants").bearer(ADMIN_KEY).json<orvexa.api.TenantRequest>(tenant_a()))
+        assert dup.status == 409u16
+        let dup_err: ErrorDto = dup.json<ErrorDto>()?
+        assert dup_err.code == "duplicate_tenant"
+
+        // Submit a case with an idempotency key.
+        let body = case_body("palpitations with chest tightness")
+        body.idempotency_key = .Some("idem-http-0001")
+        let submitted = http.call_req(post_json("/v1/cases", KEY_A, body.clone()))
+        assert submitted.status == 201u16
+        if submitted.content_type() is .Some(ct) {
+            assert ct.contains("application/json")
+        } else {
+            assert false
+        }
+        let env: orvexa.api.CaseEnvelope = submitted.json<orvexa.api.CaseEnvelope>()?
+        assert !env.replayed
+        let c = env.case
+        assert c.id == 1u64 && c.tenant == 1u64
+        assert c.phase == "in_review"
+        assert c.agent_label == .Some("Cardiology agent")
+        assert c.released == false && c.requires_clinician_review == true
+        assert c.revision == 0u64
+        assert c.vitals.heart_rate == .Some(88u64)
+        assert c.vitals.oxygen_saturation == .Some(96u64)
+        if c.assessment is .Some(a) {
+            assert a.specialty == "cardiology"
+            assert a.specialty_label == "Cardiology agent"
+            assert a.citations.len() == 3
+            assert a.citations[0].reference == "PMID:9001"
+            assert a.citations[0].source == "pubmed"
+            assert a.confidence == "moderate" // 3 citations, model synthesis fell back
+            assert a.sources_failed == ["model"]
+            assert a.model_name == "deterministic-fallback"
+            assert a.requires_clinician_review == true
+            assert a.disclaimer == "For clinician review only; not a diagnosis."
+            assert a.differential.len() == 3
+            assert a.plan.len() == 3
+        } else {
+            assert false
+        }
+
+        // Idempotent replay returns 200 with the same case and does not create a second row.
+        let replay = http.call_req(post_json("/v1/cases", KEY_A, body.clone()))
+        assert replay.status == 200u16
+        let replay_env: orvexa.api.CaseEnvelope = replay.json<orvexa.api.CaseEnvelope>()?
+        assert replay_env.replayed && replay_env.case.id == c.id
+
+        // Second distinct case for pagination.
+        let second = http.call_req(post_json("/v1/cases", KEY_A, case_body("recurrent seizure")))
+        assert second.status == 201u16
+        let second_env: orvexa.api.CaseEnvelope = second.json<orvexa.api.CaseEnvelope>()?
+        assert second_env.case.agent_label == .Some("Neurology agent")
+
+        // Read one case.
+        let got = http.call_req(http.TestReq.get("/v1/cases/1").bearer(KEY_A))
+        assert got.status == 200u16
+        let got_env: orvexa.api.CaseEnvelope = got.json<orvexa.api.CaseEnvelope>()?
+        assert got_env.case.id == 1u64 && got_env.case.phase == "in_review"
+
+        // Bad case ids are rejected as invalid input, missing ids as 404.
+        assert http.call_req(http.TestReq.get("/v1/cases/abc").bearer(KEY_A)).status == 400u16
+        assert http.call_req(http.TestReq.get("/v1/cases/0").bearer(KEY_A)).status == 400u16
+        let absent = http.call_req(http.TestReq.get("/v1/cases/999").bearer(KEY_A))
+        assert absent.status == 404u16
+        let absent_err: ErrorDto = absent.json<ErrorDto>()?
+        assert absent_err.code == "case_not_found"
+
+        // Pagination: limit=1 returns case 1, cursor 2; limit=0 and limit=101 are refused.
+        let page1 = http.call_req(http.TestReq.get("/v1/cases?limit=1").bearer(KEY_A))
+        assert page1.status == 200u16
+        let p1: orvexa.api.CaseListDto = page1.json<orvexa.api.CaseListDto>()?
+        assert p1.total == 2u64 && p1.cases.len() == 1 && p1.cases[0].id == 1u64
+        assert p1.next == .Some(2u64)
+        let page2 = http.call_req(http.TestReq.get("/v1/cases?limit=1&after=2").bearer(KEY_A))
+        assert page2.status == 200u16
+        let p2: orvexa.api.CaseListDto = page2.json<orvexa.api.CaseListDto>()?
+        assert p2.cases.len() == 1 && p2.cases[0].id == 2u64 && p2.next is .None
+        assert http.call_req(http.TestReq.get("/v1/cases?limit=0").bearer(KEY_A)).status == 400u16
+        assert http.call_req(http.TestReq.get("/v1/cases?limit=101").bearer(KEY_A)).status == 400u16
+        assert http.call_req(http.TestReq.get("/v1/cases?limit=abc").bearer(KEY_A)).status == 400u16
+        assert http.call_req(http.TestReq.get("/v1/cases?after=0").bearer(KEY_A)).status == 400u16
+
+        // Release before sign is refused with 409.
+        let early = http.call_req(http.TestReq.post("/v1/cases/1/release").bearer(KEY_A).json<orvexa.api.ClinicianRequest>(orvexa.api.ClinicianRequest { clinician_id: 10 }))
+        assert early.status == 409u16
+        let early_err: ErrorDto = early.json<ErrorDto>()?
+        assert early_err.code == "invalid_transition"
+
+        // Clinician 11 signs; clinician 10 (not the signer) may not release; clinician 11 may.
+        let signed = http.call_req(http.TestReq.post("/v1/cases/1/sign").bearer(KEY_A).json<orvexa.api.ClinicianRequest>(orvexa.api.ClinicianRequest { clinician_id: 11 }))
+        assert signed.status == 200u16
+        let signed_env: orvexa.api.CaseEnvelope = signed.json<orvexa.api.CaseEnvelope>()?
+        assert signed_env.case.phase == "signed"
+        assert signed_env.case.released == false
+        if signed_env.case.signature is .Some(sig) {
+            assert sig.clinician == 11u64 && sig.valid == true
+            assert sig.attestation_hi != 0u64 || sig.attestation_lo != 0u64
+        } else {
+            assert false
+        }
+
+        let wrong = http.call_req(http.TestReq.post("/v1/cases/1/release").bearer(KEY_A).json<orvexa.api.ClinicianRequest>(orvexa.api.ClinicianRequest { clinician_id: 10 }))
+        assert wrong.status == 403u16
+        let wrong_err: ErrorDto = wrong.json<ErrorDto>()?
+        assert wrong_err.code == "not_signer"
+
+        let released = http.call_req(http.TestReq.post("/v1/cases/1/release").bearer(KEY_A).json<orvexa.api.ClinicianRequest>(orvexa.api.ClinicianRequest { clinician_id: 11 }))
+        assert released.status == 200u16
+        let released_env: orvexa.api.CaseEnvelope = released.json<orvexa.api.CaseEnvelope>()?
+        assert released_env.case.phase == "released"
+        assert released_env.case.released == true
+        assert released_env.case.requires_clinician_review == false
+
+        // Released is terminal; signing or returning after release is refused.
+        let again = http.call_req(http.TestReq.post("/v1/cases/1/release").bearer(KEY_A).json<orvexa.api.ClinicianRequest>(orvexa.api.ClinicianRequest { clinician_id: 11 }))
+        assert again.status == 409u16
+        let after_return = http.call_req(http.TestReq.post("/v1/cases/1/return").bearer(KEY_A))
+        assert after_return.status == 409u16
+
+        // Audit trail: 7 chained entries for case 1, chain valid, tenant-scoped.
+        let audit = http.call_req(http.TestReq.get("/v1/audit").bearer(KEY_A))
+        assert audit.status == 200u16
+        let ad: orvexa.api.AuditDto = audit.json<orvexa.api.AuditDto>()?
+        assert ad.chain_valid == true
+        // Case 1: 5 synthesis entries + signed + released. Case 2: 5 synthesis entries. Total 12.
+        assert ad.count == 12u64
+        assert ad.entries[0].kind == "case_opened"
+        assert ad.entries[10].kind == "signed"
+        assert ad.entries[11].kind == "released"
+        assert ad.entries[11].case_id == 1u64
+        let k = 1u64
+        for i in 0..ad.entries.len() {
+            assert ad.entries[i].seq == k
+            k = k + 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------- review actions over HTTP
+
+test "HTTP review actions: return, revise, reject, and the revision limit" {
+    provide {
+        orvexa.api.OrvexaApi,
+        orvexa.effects.Db.Memory,
+        orvexa.effects.Clock.Fixed(orvexa.tests.pipeline.ts()),
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Memory,
+        orvexa.effects.HttpCall.Fixed(fixed_kb()),
+        orvexa.effects.Rand.Fixed(7u64),
+        orvexa.effects.Env.Values(test_env()),
+    } {
+        let _ = http.call_req(http.TestReq.post("/v1/tenants").bearer(ADMIN_KEY).json<orvexa.api.TenantRequest>(tenant_a()))
+        let submitted = http.call_req(post_json("/v1/cases", KEY_A, case_body("fever and fatigue")))
+        assert submitted.status == 201u16
+
+        // Return -> revise (revision 1) -> return -> revise (revision 2) -> return -> refused.
+        let r1 = http.call_req(http.TestReq.post("/v1/cases/1/return").bearer(KEY_A))
+        assert r1.status == 200u16
+        let r1e: orvexa.api.CaseEnvelope = r1.json<orvexa.api.CaseEnvelope>()?
+        assert r1e.case.phase == "returned"
+
+        let rev1 = http.call_req(http.TestReq.post("/v1/cases/1/revise").bearer(KEY_A).json<orvexa.api.ReviseRequest>(orvexa.api.ReviseRequest { summary: "Clinician-edited draft summary." }))
+        assert rev1.status == 200u16
+        let rev1e: orvexa.api.CaseEnvelope = rev1.json<orvexa.api.CaseEnvelope>()?
+        assert rev1e.case.phase == "in_review" && rev1e.case.revision == 1u64
+        if rev1e.case.assessment is .Some(a) { assert a.summary == "Clinician-edited draft summary." } else { assert false }
+
+        let _ = http.call_req(http.TestReq.post("/v1/cases/1/return").bearer(KEY_A))
+        let rev2 = http.call_req(http.TestReq.post("/v1/cases/1/revise").bearer(KEY_A).json<orvexa.api.ReviseRequest>(orvexa.api.ReviseRequest { summary: "Second edit." }))
+        assert rev2.status == 200u16
+        let rev2e: orvexa.api.CaseEnvelope = rev2.json<orvexa.api.CaseEnvelope>()?
+        assert rev2e.case.revision == 2u64
+
+        let _ = http.call_req(http.TestReq.post("/v1/cases/1/return").bearer(KEY_A))
+        let over = http.call_req(http.TestReq.post("/v1/cases/1/revise").bearer(KEY_A).json<orvexa.api.ReviseRequest>(orvexa.api.ReviseRequest { summary: "Third edit must fail." }))
+        assert over.status == 409u16
+        let over_err: ErrorDto = over.json<ErrorDto>()?
+        assert over_err.code == "invalid_transition"
+
+        // Empty or oversized revision summaries are rejected as invalid input.
+        let empty = http.call_req(http.TestReq.post("/v1/cases/1/revise").bearer(KEY_A).json<orvexa.api.ReviseRequest>(orvexa.api.ReviseRequest { summary: "" }))
+        assert empty.status == 400u16
+        let empty_err: ErrorDto = empty.json<ErrorDto>()?
+        assert empty_err.code == "invalid_summary"
+
+        // Reject from in_review works; unknown reasons are refused.
+        let rev2_back = http.call_req(http.TestReq.post("/v1/cases/1/revise").bearer(KEY_A).json<orvexa.api.ReviseRequest>(orvexa.api.ReviseRequest { summary: "Rejected case placeholder." }))
+        assert rev2_back.status == 409u16 // still returned (limit reached), case stays Returned
+        let reject_bad = http.call_req(http.TestReq.post("/v1/cases/1/reject").bearer(KEY_A).json<orvexa.api.RejectRequest>(orvexa.api.RejectRequest { reason: "not-a-reason" }))
+        assert reject_bad.status == 400u16
+        // A fresh case goes straight from in_review to rejected.
+        let s2 = http.call_req(post_json("/v1/cases", KEY_A, case_body("fever and fatigue")))
+        assert s2.status == 201u16
+        let reject = http.call_req(http.TestReq.post("/v1/cases/2/reject").bearer(KEY_A).json<orvexa.api.RejectRequest>(orvexa.api.RejectRequest { reason: "unsafe_recommendation" }))
+        assert reject.status == 200u16
+        let reject_e: orvexa.api.CaseEnvelope = reject.json<orvexa.api.CaseEnvelope>()?
+        assert reject_e.case.phase == "rejected" && reject_e.case.released == false
+
+        // Audit chain stays valid through the whole error-and-retry history.
+        let audit = http.call_req(http.TestReq.get("/v1/audit").bearer(KEY_A))
+        assert audit.status == 200u16
+        let ad: orvexa.api.AuditDto = audit.json<orvexa.api.AuditDto>()?
+        assert ad.chain_valid == true
+        assert ad.entries[ad.entries.len() - 1].kind == "rejected"
+    }
+}
+
+// ---------------------------------------------------------------- PHI grep-assert
+
+test "no PHI in any error body or log line" {
+    provide {
+        orvexa.api.OrvexaApi,
+        orvexa.effects.Db.Memory,
+        orvexa.effects.Clock.Fixed(orvexa.tests.pipeline.ts()),
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Memory,
+        orvexa.effects.HttpCall.Fixed(fixed_kb()),
+        orvexa.effects.Rand.Fixed(7u64),
+        orvexa.effects.Env.Values(test_env()),
+    } {
+        let _ = http.call_req(http.TestReq.post("/v1/tenants").bearer(ADMIN_KEY).json<orvexa.api.TenantRequest>(tenant_a()))
+        // Successful intake carrying the sentinel in the free-text complaint.
+        let ok = http.call_req(post_json("/v1/cases", KEY_A, case_body("${PHI_SENTINEL} chest tightness")))
+        assert ok.status == 201u16
+
+        // Collect a spread of error responses, including ones whose input carries the sentinel.
+        let bodies: Vec<str> = []
+        let r1 = http.call_req(http.TestReq.get("/v1/cases"))
+        bodies.push(r1.body_text()?)
+        let r2 = http.call_req(http.TestReq.post("/v1/cases").bearer("wrong-token-0123456789").json<orvexa.api.CreateCaseRequest>(case_body("${PHI_SENTINEL} chest tightness")))
+        assert r2.status == 401u16
+        bodies.push(r2.body_text()?)
+        let r3 = http.call_req(http.TestReq.post("/v1/cases").bearer(KEY_A).body_text("{not-json ${PHI_SENTINEL}"))
+        assert r3.status == 400u16 || r3.status == 422u16
+        bodies.push(r3.body_text()?)
+        let r4 = http.call_req(http.TestReq.post("/v1/cases").bearer(KEY_A).json<orvexa.api.CreateCaseRequest>(orvexa.api.CreateCaseRequest {
+            patient_id: 101, age_months: 480, sex: "female", ordering_clinician: 10,
+            complaint: "${PHI_SENTINEL} out-of-range vitals", heart_rate: .Some(999u64),
+        }))
+        assert r4.status == 400u16
+        bodies.push(r4.body_text()?)
+        let r5 = http.call_req(http.TestReq.post("/v1/cases/1/release").bearer(KEY_A).json<orvexa.api.ClinicianRequest>(orvexa.api.ClinicianRequest { clinician_id: 10 }))
+        assert r5.status == 409u16
+        bodies.push(r5.body_text()?)
+        let r6 = http.call_req(http.TestReq.post("/v1/cases/1/revise").bearer(KEY_A).json<orvexa.api.ReviseRequest>(orvexa.api.ReviseRequest { summary: "${PHI_SENTINEL} too early" }))
+        assert r6.status == 409u16
+        bodies.push(r6.body_text()?)
+        let r7 = http.call_req(http.TestReq.get("/v1/cases/404").bearer(KEY_A))
+        bodies.push(r7.body_text()?)
+        let r8 = http.call_req(http.TestReq.post("/v1/cases/1/reject").bearer(KEY_A).json<orvexa.api.RejectRequest>(orvexa.api.RejectRequest { reason: "other" }))
+        assert r8.status == 200u16
+
+        // Error bodies are fixed code/message pairs: never the sentinel, never echoed input.
+        for i in 0..bodies.len() {
+            assert !bodies[i].contains(PHI_SENTINEL)
+            assert !bodies[i].contains("storage")
+            let e: ErrorDto = std.json.decode<ErrorDto>(bodies[i])?
+            assert e.code.len() > 0 && e.message.len() > 0
+            assert e.message.len() <= 300
+        }
+
+        // Logs: LogEntry has only enum codes and opaque numeric ids; render and grep them.
+        let logs = orvexa.effects.Log.recorded()
+        assert logs.len() > 0
+        for i in 0..logs.len() {
+            let rendered = std.text.show(logs[i])
+            assert !rendered.contains(PHI_SENTINEL)
+            assert !rendered.contains("chest tightness")
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tenant isolation
+
+test "tenant isolation over HTTP: keys address only their own tenant's cases" {
+    provide {
+        orvexa.api.OrvexaApi,
+        orvexa.effects.Db.Memory,
+        orvexa.effects.Clock.Fixed(orvexa.tests.pipeline.ts()),
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Memory,
+        orvexa.effects.HttpCall.Fixed(fixed_kb()),
+        orvexa.effects.Rand.Fixed(7u64),
+        orvexa.effects.Env.Values(test_env()),
+    } {
+        assert http.call_req(http.TestReq.post("/v1/tenants").bearer(ADMIN_KEY).json<orvexa.api.TenantRequest>(tenant_a())).status == 201u16
+        assert http.call_req(http.TestReq.post("/v1/tenants").bearer(ADMIN_KEY).json<orvexa.api.TenantRequest>(tenant_b())).status == 201u16
+
+        let sa = http.call_req(post_json("/v1/cases", KEY_A, case_body("fever and fatigue")))
+        assert sa.status == 201u16
+        let sa_e: orvexa.api.CaseEnvelope = sa.json<orvexa.api.CaseEnvelope>()?
+        assert sa_e.case.tenant == 1u64
+
+        // Tenant B cannot read, list, mutate, or audit tenant A's case.
+        assert http.call_req(http.TestReq.get("/v1/cases/1").bearer(KEY_B)).status == 404u16
+        let lb = http.call_req(http.TestReq.get("/v1/cases").bearer(KEY_B))
+        assert lb.status == 200u16
+        let lbd: orvexa.api.CaseListDto = lb.json<orvexa.api.CaseListDto>()?
+        assert lbd.total == 0u64 && lbd.cases.len() == 0
+        assert http.call_req(http.TestReq.post("/v1/cases/1/sign").bearer(KEY_B).json<orvexa.api.ClinicianRequest>(orvexa.api.ClinicianRequest { clinician_id: 11 })).status == 404u16
+        assert http.call_req(http.TestReq.post("/v1/cases/1/return").bearer(KEY_B)).status == 404u16
+        let ab = http.call_req(http.TestReq.get("/v1/audit").bearer(KEY_B))
+        assert ab.status == 200u16
+        let abd: orvexa.api.AuditDto = ab.json<orvexa.api.AuditDto>()?
+        assert abd.count == 0u64 && abd.chain_valid == true
+
+        // Tenant A's case is untouched and its audit chain verifies.
+        let ga = http.call_req(http.TestReq.get("/v1/cases/1").bearer(KEY_A))
+        assert ga.status == 200u16
+        let gae: orvexa.api.CaseEnvelope = ga.json<orvexa.api.CaseEnvelope>()?
+        assert gae.case.phase == "in_review"
+        let aa = http.call_req(http.TestReq.get("/v1/audit").bearer(KEY_A))
+        let aad: orvexa.api.AuditDto = aa.json<orvexa.api.AuditDto>()?
+        assert aad.count == 5u64 && aad.chain_valid == true
+    }
+}
+
+
+

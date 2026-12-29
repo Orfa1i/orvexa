@@ -1,0 +1,472 @@
+namespace orvexa.api
+
+// HTTP API on `pkg/http`. Loopback only in Blood: TLS termination, security headers and rate
+// limiting are the reverse proxy's job (see PROXY.md).
+//
+// Every tenant route authenticates a bearer API key by hashing it and looking up the stored
+// digest, then mints a `TenantScope`. There is no other way to build a scope, so a handler
+// cannot accidentally touch another tenant's rows. Error bodies are fixed strings: no field of
+// a failed request, no exception detail and no patient text is ever echoed back.
+
+const R_HEALTH: u32 = 0u32
+const R_SPECIALISTS: u32 = 1u32
+const R_PROVISION_TENANT: u32 = 2u32
+const R_SUBMIT_CASE: u32 = 3u32
+const R_LIST_CASES: u32 = 4u32
+const R_GET_CASE: u32 = 5u32
+const R_SIGN_CASE: u32 = 6u32
+const R_RELEASE_CASE: u32 = 7u32
+const R_RETURN_CASE: u32 = 8u32
+const R_REVISE_CASE: u32 = 9u32
+const R_REJECT_CASE: u32 = 10u32
+const R_AUDIT: u32 = 11u32
+
+enum ReviewOp { DoSign, DoRelease, DoReturn, DoRevise, DoReject }
+
+// ---------------------------------------------------------------- error helpers
+
+fn unauthorized() -> http.Response {
+    http.Response.error_json(401u16, "unauthorized", "A valid tenant API key is required.")
+}
+
+fn storage_error() -> http.Response {
+    http.Response.error_json(500u16, "storage_error", "The storage operation failed.")
+}
+
+fn bad_request(code: str, message: str) -> http.Response {
+    http.Response.error_json(400u16, code, message)
+}
+
+fn bad_query(message: str) -> http.Response {
+    http.Response.error_json(400u16, "invalid_query", message)
+}
+
+fn fail_pipeline(e: orvexa.pipeline.PipelineError) -> http.Response {
+    match e {
+        .CaseNotFound => http.Response.error_json(404u16, "case_not_found", "Case not found."),
+        .MissingAssessment => http.Response.error_json(409u16, "missing_assessment", "Case has no assessment yet."),
+        .InvalidTransition => http.Response.error_json(409u16, "invalid_transition", "That action is not allowed in the case's current state."),
+        .NotSigner => http.Response.error_json(403u16, "not_signer", "Only the signing clinician may release this assessment."),
+        .InvalidSlug => http.Response.error_json(400u16, "invalid_slug", "slug must be 3-32 lowercase letters, digits or inner hyphens."),
+        .InvalidApiKey => http.Response.error_json(400u16, "invalid_api_key", "api_key must be 16-128 characters."),
+        .DuplicateTenant => http.Response.error_json(409u16, "duplicate_tenant", "A tenant with that slug already exists."),
+        .Storage { .. } => storage_error(),
+    }
+}
+
+fn auth_rejected() needs { orvexa.effects.Log } {
+    orvexa.effects.Log.emit(orvexa.effects.LogEntry { level: .Warn, code: .AuthRejected })
+}
+
+// ---------------------------------------------------------------- auth
+
+fn authenticate(req: http.Request) -> Result<orvexa.store.TenantScope, http.Response> needs { orvexa.effects.Db, orvexa.effects.Log } {
+    let token = match (req.bearer()) {
+        .Some(t) => t,
+        .None => {
+            auth_rejected()
+            return .Err(unauthorized())
+        }
+    }
+    let parsed = match (orvexa.domain.ApiKey.parse(token)) {
+        .Some(k) => k,
+        .None => {
+            auth_rejected()
+            return .Err(unauthorized())
+        }
+    }
+    let digest = orvexa.domain.digest_text(orvexa.domain.ApiKey.text(parsed))
+    let found: Option<orvexa.domain.TenantRecord> = try {
+        orvexa.effects.Db.tenant_by_key_digest(digest)?
+    } catch { _ => return .Err(storage_error()) }
+    match found {
+        .Some(tenant) => .Ok(orvexa.store.TenantScope.of_verified(tenant.id)),
+        .None => {
+            auth_rejected()
+            .Err(unauthorized())
+        }
+    }
+}
+
+// ---------------------------------------------------------------- parsing helpers
+
+// Every malformed body collapses to one fixed error so parser detail (offset, token labels,
+// field names) never reaches a client.
+fn parse_body<T: std.Json>(req: http.Request) -> Result<T, http.Response> {
+    try {
+        .Ok(req.json<T>()?)
+    } catch {
+        http.Answered { .. } => .Err(bad_request("invalid_json", "Request body is not valid JSON or has missing or mistyped fields.")),
+    }
+}
+
+fn case_id_param(req: http.Request) -> Result<orvexa.domain.CaseId, http.Response> {
+    let raw = match (req.param(0u64)) {
+        .Some(x) => x,
+        .None => return .Err(bad_request("invalid_case_id", "Case id must be a positive integer.")),
+    }
+    let n: u64 = try { std.text.parse_u64(raw)? } catch { _ => return .Err(bad_request("invalid_case_id", "Case id must be a positive integer.")) }
+    match (orvexa.domain.CaseId.from_raw(n)) {
+        .Some(id) => .Ok(id),
+        .None => .Err(bad_request("invalid_case_id", "Case id must be a positive integer.")),
+    }
+}
+
+fn clinician_from_body(req: http.Request) -> Result<orvexa.domain.ClinicianId, http.Response> {
+    let body: ClinicianRequest = match (parse_body<ClinicianRequest>(req)) {
+        .Ok(b) => b,
+        .Err(r) => return .Err(r),
+    }
+    match (orvexa.domain.ClinicianId.from_raw(body.clinician_id)) {
+        .Some(c) => .Ok(c),
+        .None => .Err(bad_request("invalid_clinician", "clinician_id must be a positive integer.")),
+    }
+}
+
+/// Extract a query parameter value from a raw query string (no percent-decoding; the only
+/// parameters are integers).
+fn query_value(query: str, key: str) -> Option<str> {
+    let n = query.len()
+    let klen = key.len()
+    for i in 0..n {
+        let at_start = i == 0 || query.byte(i - 1) == 38
+        if at_start && i + klen + 1 <= n && std.text.matches_at(query, i, key) && query.byte(i + klen) == 61 {
+            // Collect raw bytes; a non-ASCII byte cannot be part of an integer query parameter.
+            let out = std.bytes.Bytes.new()
+            for j in (i + klen + 1)..n {
+                let b = query.byte(j)
+                if b == 38 || b == 37 {
+                    return try { .Some(std.bytes.to_str(out.view_of())?) } catch { std.Malformed { .. } => .None }
+                }
+                if b >= 128u8 { return .None }
+                out.push_byte(b)
+            }
+            return try { .Some(std.bytes.to_str(out.view_of())?) } catch { std.Malformed { .. } => .None }
+        }
+    }
+    .None
+}
+
+fn parse_limit(query: str) -> Result<orvexa.domain.PageSize, http.Response> {
+    match (query_value(query, "limit")) {
+        .None => .Ok(orvexa.domain.PageSize.default_size()),
+        .Some(raw) => {
+            let n: u64 = try { std.text.parse_u64(raw)? } catch { _ => return .Err(bad_query("limit must be an integer between 1 and 100.")) }
+            match (orvexa.domain.PageSize.parse(n)) {
+                .Some(p) => .Ok(p),
+                .None => .Err(bad_query("limit must be an integer between 1 and 100.")),
+            }
+        }
+    }
+}
+
+fn parse_after(query: str) -> Result<Option<orvexa.domain.CaseId>, http.Response> {
+    match (query_value(query, "after")) {
+        .None => .Ok(.None),
+        .Some(raw) => {
+            let n: u64 = try { std.text.parse_u64(raw)? } catch { _ => return .Err(bad_query("after must be a case id.")) }
+            match (orvexa.domain.CaseId.from_raw(n)) {
+                .Some(id) => .Ok(.Some(id)),
+                .None => .Err(bad_query("after must be a case id.")),
+            }
+        }
+    }
+}
+
+fn respond_case(rec: orvexa.domain.CaseRecord) -> http.Response {
+    http.Response.json(200u16, CaseEnvelope { case: case_dto(rec), replayed: false })
+}
+
+// ---------------------------------------------------------------- pure endpoints
+
+fn handle_health() -> http.Response {
+    http.Response.json(200u16, HealthDto { status: "ok", service: "orvexa", version: "0.1.0" })
+}
+
+fn handle_specialists() -> http.Response {
+    let out: Vec<SpecialistDto> = []
+    let all = orvexa.domain.Specialty.all()
+    for i in 0..all.len() {
+        let sp = all[i]
+        let aid: u64 = match (orvexa.domain.Specialty.agent_id(sp)) {
+            .Some(a) => a.raw(),
+            .None => 0u64,
+        }
+        out.push(SpecialistDto {
+            specialty: orvexa.domain.Specialty.code(sp),
+            label: orvexa.domain.Specialty.agent_label(sp),
+            agent_id: aid,
+        })
+    }
+    http.Response.json(200u16, out)
+}
+
+// ---------------------------------------------------------------- tenant provisioning (admin)
+
+fn handle_provision_tenant(req: http.Request) -> http.Response needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.Log, orvexa.effects.Env } {
+    let configured = match (orvexa.effects.Env.get(orvexa.effects.EnvKey.AdminKey)) {
+        .Some(k) => k,
+        .None => {
+            auth_rejected()
+            return http.Response.error_json(403u16, "provisioning_disabled", "Tenant provisioning is disabled. Set ORVEXA_ADMIN_KEY on the server to enable it.")
+        }
+    }
+    if configured.len() < 16 {
+        auth_rejected()
+        return http.Response.error_json(403u16, "provisioning_disabled", "Tenant provisioning is disabled. ORVEXA_ADMIN_KEY is too short.")
+    }
+    let presented = match (req.bearer()) {
+        .Some(t) => t,
+        .None => {
+            auth_rejected()
+            return unauthorized()
+        }
+    }
+    let want = orvexa.domain.digest_text(configured)
+    let got = orvexa.domain.digest_text(presented)
+    if want != got {
+        auth_rejected()
+        return unauthorized()
+    }
+    let body: TenantRequest = match (parse_body<TenantRequest>(req)) {
+        .Ok(b) => b,
+        .Err(r) => return r,
+    }
+    let name_len = body.display_name.len()
+    if name_len == 0 || name_len > 120 {
+        return bad_request("invalid_display_name", "display_name must be 1-120 characters.")
+    }
+    let record = try {
+        orvexa.pipeline.provision_tenant(body.slug, body.display_name, body.api_key, orvexa.effects.Clock.now())?
+    } catch { e => return fail_pipeline(e) }
+    http.Response.json(201u16, tenant_dto(record))
+}
+
+// ---------------------------------------------------------------- case submission
+
+fn handle_submit_case(req: http.Request) -> http.Response needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log, orvexa.effects.HttpCall, orvexa.effects.Rand, orvexa.effects.Env } {
+    let scope = match (authenticate(req)) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let body: CreateCaseRequest = match (parse_body<CreateCaseRequest>(req)) {
+        .Ok(b) => b,
+        .Err(r) => return r,
+    }
+    let intake = match (intake_from_request(body)) {
+        .Some(i) => i,
+        .None => return bad_request("invalid_request", "Case intake failed validation."),
+    }
+    let sub = try {
+        orvexa.pipeline.submit_case(scope, intake)?
+    } catch { e => return fail_pipeline(e) }
+    let envelope = case_envelope(sub)
+    let status: u16 = if envelope.replayed { 200u16 } else { 201u16 }
+    http.Response.json(status, envelope)
+}
+
+// ---------------------------------------------------------------- reads
+
+fn handle_list_cases(req: http.Request) -> http.Response needs { orvexa.effects.Db, orvexa.effects.Log } {
+    let scope = match (authenticate(req)) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let query_bytes: [u8] = req.query()
+    let query: str = std.bytes.to_str(query_bytes) ?? ""
+    let limit = match (parse_limit(query)) {
+        .Ok(p) => p,
+        .Err(r) => return r,
+    }
+    let after = match (parse_after(query)) {
+        .Ok(a) => a,
+        .Err(r) => return r,
+    }
+    let page = try {
+        orvexa.pipeline.page_cases(scope, orvexa.domain.PageRequest { limit, after })?
+    } catch { e => return fail_pipeline(e) }
+    http.Response.json(200u16, case_list(page))
+}
+
+fn handle_get_case(req: http.Request) -> http.Response needs { orvexa.effects.Db, orvexa.effects.Log } {
+    let scope = match (authenticate(req)) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let id = match (case_id_param(req)) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let found: Option<orvexa.domain.CaseRecord> = try {
+        orvexa.effects.Db.get_case(scope, id)?
+    } catch { _ => return storage_error() }
+    match found {
+        .Some(rec) => respond_case(rec),
+        .None => http.Response.error_json(404u16, "case_not_found", "Case not found."),
+    }
+}
+
+fn handle_audit(req: http.Request) -> http.Response needs { orvexa.effects.Db, orvexa.effects.Log, orvexa.effects.AuditSink } {
+    let scope = match (authenticate(req)) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let tenant = orvexa.store.TenantScope.tenant(scope)
+    let entries = orvexa.effects.AuditSink.entries(tenant)
+    let valid = orvexa.effects.AuditSink.verify(tenant)
+    let out: Vec<AuditEntryDto> = []
+    for i in 0..entries.len() {
+        out.push(audit_entry_dto(entries[i]))
+    }
+    http.Response.json(200u16, AuditDto { entries: out, count: entries.len(), chain_valid: valid })
+}
+
+// ---------------------------------------------------------------- clinician review actions
+
+fn handle_sign(req: http.Request) -> http.Response needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log } {
+    let scope = match (authenticate(req)) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let id = match (case_id_param(req)) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let clinician = match (clinician_from_body(req)) {
+        .Ok(c) => c,
+        .Err(r) => return r,
+    }
+    let rec = try {
+        orvexa.pipeline.sign_case(scope, id, clinician)?
+    } catch { e => return fail_pipeline(e) }
+    respond_case(rec)
+}
+
+fn handle_release(req: http.Request) -> http.Response needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log } {
+    let scope = match (authenticate(req)) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let id = match (case_id_param(req)) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let clinician = match (clinician_from_body(req)) {
+        .Ok(c) => c,
+        .Err(r) => return r,
+    }
+    let rec = try {
+        orvexa.pipeline.release_case(scope, id, clinician)?
+    } catch { e => return fail_pipeline(e) }
+    respond_case(rec)
+}
+
+fn handle_return(req: http.Request) -> http.Response needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log } {
+    let scope = match (authenticate(req)) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let id = match (case_id_param(req)) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let rec = try {
+        orvexa.pipeline.return_case(scope, id)?
+    } catch { e => return fail_pipeline(e) }
+    respond_case(rec)
+}
+
+fn handle_revise(req: http.Request) -> http.Response needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log } {
+    let scope = match (authenticate(req)) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let id = match (case_id_param(req)) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let body: ReviseRequest = match (parse_body<ReviseRequest>(req)) {
+        .Ok(b) => b,
+        .Err(r) => return r,
+    }
+    let summary_len = body.summary.len()
+    if summary_len == 0 || summary_len > 2_000 {
+        return bad_request("invalid_summary", "summary must be 1-2000 characters.")
+    }
+    let rec = try {
+        orvexa.pipeline.revise_case(scope, id, body.summary)?
+    } catch { e => return fail_pipeline(e) }
+    respond_case(rec)
+}
+
+fn handle_reject(req: http.Request) -> http.Response needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.AuditSink, orvexa.effects.Log } {
+    let scope = match (authenticate(req)) {
+        .Ok(s) => s,
+        .Err(r) => return r,
+    }
+    let id = match (case_id_param(req)) {
+        .Ok(v) => v,
+        .Err(r) => return r,
+    }
+    let body: RejectRequest = match (parse_body<RejectRequest>(req)) {
+        .Ok(b) => b,
+        .Err(r) => return r,
+    }
+    let reason = match (parse_reject_reason(body.reason)) {
+        .Some(x) => x,
+        .None => return bad_request("invalid_reason", "reason must be one of insufficient_evidence, unsafe_recommendation, out_of_scope, duplicate, other."),
+    }
+    let rec = try {
+        orvexa.pipeline.reject_case(scope, id, reason)?
+    } catch { e => return fail_pipeline(e) }
+    respond_case(rec)
+}
+
+// ---------------------------------------------------------------- the App layer
+
+pub layer OrvexaApi: http.App needs {
+    orvexa.effects.Db,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+    orvexa.effects.HttpCall,
+    orvexa.effects.Rand,
+    orvexa.effects.Env,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/healthz", R_HEALTH)?
+        b.add(http.Method.Get, "/v1/specialists", R_SPECIALISTS)?
+        b.add(http.Method.Post, "/v1/tenants", R_PROVISION_TENANT)?
+        b.add(http.Method.Post, "/v1/cases", R_SUBMIT_CASE)?
+        b.add(http.Method.Get, "/v1/cases", R_LIST_CASES)?
+        b.add(http.Method.Get, "/v1/cases/{id}", R_GET_CASE)?
+        b.add(http.Method.Post, "/v1/cases/{id}/sign", R_SIGN_CASE)?
+        b.add(http.Method.Post, "/v1/cases/{id}/release", R_RELEASE_CASE)?
+        b.add(http.Method.Post, "/v1/cases/{id}/return", R_RETURN_CASE)?
+        b.add(http.Method.Post, "/v1/cases/{id}/revise", R_REVISE_CASE)?
+        b.add(http.Method.Post, "/v1/cases/{id}/reject", R_REJECT_CASE)?
+        b.add(http.Method.Get, "/v1/audit", R_AUDIT)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer
+        }
+        match req.route_id() {
+            R_HEALTH => handle_health(),
+            R_SPECIALISTS => handle_specialists(),
+            R_PROVISION_TENANT => handle_provision_tenant(req),
+            R_SUBMIT_CASE => handle_submit_case(req),
+            R_LIST_CASES => handle_list_cases(req),
+            R_GET_CASE => handle_get_case(req),
+            R_SIGN_CASE => handle_sign(req),
+            R_RELEASE_CASE => handle_release(req),
+            R_RETURN_CASE => handle_return(req),
+            R_REVISE_CASE => handle_revise(req),
+            R_REJECT_CASE => handle_reject(req),
+            R_AUDIT => handle_audit(req),
+            _ => http.Response.error_json(404u16, "not_found", "Route not found."),
+        }
+    }
+}
+

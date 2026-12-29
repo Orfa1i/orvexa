@@ -1,0 +1,20 @@
+{
+  "allow": [
+    "unwired_export",
+    "silent_catch",
+    "large_copy_struct",
+    "unused_fails",
+    "needless_clone",
+    "unused_needs",
+    "unmarked_copy"
+  ],
+  "affine": [
+    "orvexa.api.ClinicianRequest",
+    "orvexa.api.ReviewOp",
+    "orvexa.api.SignatureDto",
+    "orvexa.domain.Vitals",
+    "orvexa.store.TenantScope",
+    "orvexa.tests.pipeline.MockState",
+    "orvexa.verify.AssessmentModel"
+  ]
+}

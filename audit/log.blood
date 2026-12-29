@@ -61,7 +61,7 @@ pub fn AuditLog.append(mut log: AuditLog, move ticket: AuditTicket) -> AuditEntr
     let seq = orvexa.domain.AuditSeq.from_raw(seq_raw) ?? orvexa.domain.AuditSeq.first()
     let hash = orvexa.domain.audit_link(log.head, tenant, seq, at, kind)
     let entry = AuditEntry { seq, tenant, at, kind, prev: log.head, hash }
-    log.entries.push(entry.clone())
+    log.entries.push(entry)
     log.head = hash
     entry
 }

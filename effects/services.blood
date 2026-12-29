@@ -407,7 +407,7 @@ pub layer Rand.Live: Rand needs { std.sys.Clock } {
 // ---------------------------------------------------------------- Env
 
 @derive(Eq, Copy, Show)
-pub enum EnvKey { ModelBaseUrl, KnowledgeBaseUrl, HttpPort, DefaultTenantSlug, DefaultTenantKey, DefaultClinicianId }
+pub enum EnvKey { ModelBaseUrl, KnowledgeBaseUrl, HttpPort, DefaultTenantSlug, DefaultTenantKey, DefaultClinicianId, AdminKey }
 
 pub fn EnvKey.var_name(k: EnvKey) -> str {
     match k {
@@ -417,6 +417,7 @@ pub fn EnvKey.var_name(k: EnvKey) -> str {
         .DefaultTenantSlug => "ORVEXA_DEFAULT_TENANT_SLUG"
         .DefaultTenantKey => "ORVEXA_DEFAULT_TENANT_KEY"
         .DefaultClinicianId => "ORVEXA_DEFAULT_CLINICIAN_ID"
+        .AdminKey => "ORVEXA_ADMIN_KEY"
     }
 }
 
@@ -477,7 +478,7 @@ fn audit_emit(mut st: AuditState, move ticket: orvexa.audit.AuditTicket) -> orve
     let seq = orvexa.domain.AuditSeq.from_raw(seq_raw) ?? orvexa.domain.AuditSeq.first()
     let hash = orvexa.domain.audit_link(prev, tenant, seq, at, kind)
     let entry = orvexa.audit.AuditEntry { seq, tenant, at, kind, prev, hash }
-    st.entries.push(entry.clone())
+    st.entries.push(entry)
     // Consume the linear ticket: its authority has been transferred to the appended entry.
     orvexa.audit.AuditTicket.discard(move ticket)
     entry

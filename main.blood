@@ -1,13 +1,76 @@
 namespace orvexa
 
-pub fn greet() -> str {
-    "hello from orvexa\n"
+// Orvexa process entry point: the HTTP API served on 127.0.0.1 behind a TLS-terminating
+// reverse proxy (see PROXY.md). Blood never opens a TLS listener here; exposing this port
+// directly is not supported.
+//
+// Live effect layers:
+//   std.sys.Host      OS clock, sockets, poll, DNS, random, TLS roots, stdio, env
+//   ClientFetch       single-shot outbound HTTP/1.1 client (no task pool needed)
+//   Clock.Live        wall clock
+//   Db.Memory         in-memory tenant-scoped store (the Postgres adapter is a documented gap)
+//   HttpCall.ViaCall  outbound knowledge/model calls through `pkg/http`
+//   AuditSink.Memory  append-only hash-chained audit log
+//   Log.Stdio         PHI-free structured stderr log (event codes only)
+//   Rand.Live         jitter for retry backoff
+//   Env.System        ORVEXA_* configuration
+
+const DEFAULT_PORT: u16 = 8080u16
+
+fn port_from_env() -> u16 needs { orvexa.effects.Env } {
+    match (orvexa.effects.Env.get(orvexa.effects.EnvKey.HttpPort)) {
+        .None => DEFAULT_PORT,
+        .Some(raw) => {
+            let n: u64 = try { std.text.parse_u64(raw)? } catch { _ => return DEFAULT_PORT }
+            if n >= 1u64 && n <= 65_535u64 { n.to_u16() } else { DEFAULT_PORT }
+        }
+    }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+/// Optional bootstrap: when both ORVEXA_DEFAULT_TENANT_SLUG and ORVEXA_DEFAULT_TENANT_KEY are
+/// set, provision that tenant on first boot. Nothing happens if either is missing, invalid, or
+/// the tenant already exists.
+fn bootstrap_default_tenant() needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.Log, orvexa.effects.Env } {
+    let slug_raw = match (orvexa.effects.Env.get(orvexa.effects.EnvKey.DefaultTenantSlug)) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let key_raw = match (orvexa.effects.Env.get(orvexa.effects.EnvKey.DefaultTenantKey)) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let slug = match (orvexa.domain.TenantSlug.parse(slug_raw)) {
+        .Some(s) => s,
+        .None => return,
+    }
+    let existing: Option<orvexa.domain.TenantRecord> = try {
+        orvexa.effects.Db.tenant_by_slug(slug)?
+    } catch { _ => return }
+    if existing is .Some(_) { return }
+    let _ = try {
+        orvexa.pipeline.provision_tenant(slug_raw, "Default tenant", key_raw, orvexa.effects.Clock.now())?
+    } catch { _ => return }
 }
 
-test "greets" {
-    assert greet() == "hello from orvexa\n"
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.Call.FromClient,
+        orvexa.effects.Clock.Live,
+        orvexa.effects.Db.Memory,
+        orvexa.effects.HttpCall.ViaCall,
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Stdio,
+        orvexa.effects.Rand.Live,
+        orvexa.effects.Env.System,
+        orvexa.api.OrvexaApi,
+    } {
+        bootstrap_default_tenant()
+        let port = port_from_env()
+        std.sys.Stdio.eprintln("orvexa listening on http://127.0.0.1:${port}")
+        http.serve(port)?
+    }
 }
+
