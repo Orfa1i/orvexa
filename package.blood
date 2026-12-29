@@ -2,10 +2,14 @@ Package {
     name: "orvexa"
     version: "0.1.0"
     entry: "orvexa.main"
+    ffi: Ffi {}
     toolchain: "0.0.26"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "verify", source: .Blood }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
@@ -13,3 +17,4 @@ Package {
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
+

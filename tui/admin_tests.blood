@@ -1,0 +1,78 @@
+namespace orvexa.tests.tui
+
+fn sample_row(name: str, slug: str) -> orvexa.tui.TenantRow {
+    orvexa.tui.TenantRow {
+        name: name.clone(),
+        slug: slug.clone(),
+        cases: 3u64,
+        in_review: 2u64,
+        returned: 1u64,
+        rejected: 0u64,
+        released: 0u64,
+        audit_entries: 15u64,
+        chain_ok: true,
+    }
+}
+
+fn sample_state() -> orvexa.tui.AdminState {
+    orvexa.tui.AdminState {
+        tenants: [sample_row("Clinic A", "clinic-a"), sample_row("Clinic B", "clinic-b")],
+        selected: 0u64,
+        total_cases: 6u64,
+        total_audit: 30u64,
+    }
+}
+
+test "admin TUI renders tenants, queue depth and audit health; selection wraps" {
+    let state = sample_state()
+    let app = tui.TestApp<orvexa.tui.Msg>.new(120u16, 20u16)
+    app.draw { mut v => orvexa.tui.draw_admin(state, mut v) }
+    assert app.contains("Orvexa Admin")
+    assert app.contains("Tenants 2")
+    assert app.contains("Cases 6")
+    assert app.contains("Clinic A")
+    assert app.contains("clinic-b")
+    assert app.contains("review=2")
+    assert app.contains("chain ok")
+    assert app.contains("Quit")
+
+    let redraw1 = match orvexa.tui.update_admin(mut state, .SelectNext) {
+        .Redraw => true,
+        _ => false,
+    }
+    assert redraw1 && state.selected == 1u64
+    let redraw2 = match orvexa.tui.update_admin(mut state, .SelectNext) {
+        .Redraw => true,
+        _ => false,
+    }
+    assert redraw2 && state.selected == 0u64
+    let _ = orvexa.tui.update_admin(mut state, .SelectPrev)
+    assert state.selected == 1u64
+    let quit = match orvexa.tui.update_admin(mut state, .Quit) {
+        .Quit => true,
+        _ => false,
+    }
+    assert quit
+}
+
+test "admin snapshot reflects provisioned tenants and a valid audit chain" {
+    provide {
+        orvexa.effects.Db.Memory,
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Clock.Fixed(orvexa.tests.pipeline.ts()),
+        orvexa.effects.Log.Memory,
+    } {
+        let s0 = orvexa.tui.load_snapshot()
+        assert s0.tenants.len() == 0u64 && s0.total_cases == 0u64
+
+        let _ = orvexa.pipeline.provision_tenant("tui-clinic", "TUI Clinic", "tui-tenant-key-0123456789", orvexa.tests.pipeline.ts())?
+        let s1 = orvexa.tui.load_snapshot()
+        assert s1.tenants.len() == 1u64
+        assert s1.tenants[0].name == "TUI Clinic"
+        assert s1.tenants[0].slug == "tui-clinic"
+        assert s1.tenants[0].cases == 0u64
+        assert s1.tenants[0].chain_ok == true
+        assert s1.total_audit == 0u64 // tenant provisioning itself writes no case audit
+    }
+}
+

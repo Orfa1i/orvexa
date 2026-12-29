@@ -1,0 +1,178 @@
+namespace orvexa.tui
+
+// Admin TUI (pkg/tui): tenant operations view, queue depth, terminal case counts and audit
+// chain health, read from the same effect services as the API. Run with:
+//   blood run orvexa.tui
+// The screen is rendered from `AdminState`; data is loaded once at startup by
+// `load_snapshot()` (needs Db/AuditSink), and the draw/update callbacks stay pure so they
+// can be tested with `tui.TestApp` without a terminal.
+
+@derive(Copy)
+pub enum Msg { SelectNext, SelectPrev, Quit }
+
+pub struct TenantRow {
+    pub name: str,
+    pub slug: str,
+    pub cases: u64,
+    pub in_review: u64,
+    pub returned: u64,
+    pub rejected: u64,
+    pub released: u64,
+    pub audit_entries: u64,
+    pub chain_ok: bool,
+}
+
+pub struct AdminState {
+    pub tenants: Vec<TenantRow>,
+    pub selected: u64,
+    pub total_cases: u64,
+    pub total_audit: u64,
+}
+
+pub fn empty_state() -> AdminState {
+    AdminState { tenants: [], selected: 0u64, total_cases: 0u64, total_audit: 0u64 }
+}
+
+/// Read a tenant-scoped snapshot from the Db and AuditSink services. A failed read degrades
+/// to an empty view rather than crashing the operator console.
+pub fn load_snapshot() -> AdminState needs { orvexa.effects.Db, orvexa.effects.AuditSink } {
+    let tenants = try {
+        orvexa.effects.Db.list_tenants()?
+    } catch { _ => [] }
+    let rows: Vec<TenantRow> = []
+    let total_cases: u64 = 0u64
+    let total_audit: u64 = 0u64
+    for i in 0..tenants.len() {
+        let t = tenants[i]
+        let scope = orvexa.store.TenantScope.of_verified(t.id)
+        let cases = try {
+            orvexa.effects.Db.list_cases(scope)?
+        } catch { _ => [] }
+        let in_review: u64 = 0u64
+        let returned: u64 = 0u64
+        let rejected: u64 = 0u64
+        let released: u64 = 0u64
+        for j in 0..cases.len() {
+            match orvexa.domain.AssessmentState.phase(cases[j].state) {
+                .InReview => in_review = in_review + 1u64,
+                .Returned => returned = returned + 1u64,
+                .Rejected => rejected = rejected + 1u64,
+                .Released => released = released + 1u64,
+                _ => {}
+            }
+        }
+        let n_cases = cases.len()
+        let n_audit = orvexa.effects.AuditSink.entries(t.id).len()
+        let ok = orvexa.effects.AuditSink.verify(t.id)
+        rows.push(TenantRow {
+            name: t.display_name.clone(),
+            slug: orvexa.domain.TenantSlug.text(t.slug),
+            cases: n_cases,
+            in_review,
+            returned,
+            rejected,
+            released,
+            audit_entries: n_audit,
+            chain_ok: ok,
+        })
+        total_cases = total_cases + n_cases
+        total_audit = total_audit + n_audit
+    }
+    AdminState { tenants: rows, selected: 0u64, total_cases, total_audit }
+}
+
+pub fn draw_admin(s: AdminState, mut v: tui.View<Msg>) {
+    v.col(tui.Box { padding: .all(1) }) { mut v =>
+        v.text("Orvexa Admin", .{ bold: true })
+        v.text("Tenants ${s.tenants.len()}  Cases ${s.total_cases}  Audit entries ${s.total_audit}", .{ dim: true })
+        v.text("Tenant queue (in review / returned / rejected / released) and audit chain", .{ dim: true })
+        for i in 0..s.tenants.len() {
+            let t = s.tenants[i]
+            let marker = if i == s.selected { ">" } else { " " }
+            let chain = if t.chain_ok { "chain ok" } else { "CHAIN BROKEN" }
+            v.text("${marker} ${t.name} [${t.slug}] cases=${t.cases} review=${t.in_review} returned=${t.returned} rejected=${t.rejected} released=${t.released} audit=${t.audit_entries} ${chain}", .{})
+        }
+        v.button("next", "Next tenant", .SelectNext)
+        v.button("prev", "Previous tenant", .SelectPrev)
+        v.button("quit", "Quit", .Quit)
+    }
+}
+
+pub fn update_admin(mut s: AdminState, msg: Msg) -> tui.Action {
+    match msg {
+        .SelectNext => {
+            if s.tenants.len() > 0u64 {
+                s.selected = (s.selected + 1u64) % s.tenants.len()
+            }
+            .Redraw
+        }
+        .SelectPrev => {
+            if s.tenants.len() > 0u64 {
+                if s.selected == 0u64 {
+                    s.selected = s.tenants.len() - 1u64
+                } else {
+                    s.selected = s.selected - 1u64
+                }
+            }
+            .Redraw
+        }
+        .Quit => .Quit,
+    }
+}
+
+pub fn on_admin_key(ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0u8), ev) {
+        .Quit
+    } else if tui.matches_chord(tui.chord('n', 0u8), ev) {
+        .None
+    } else {
+        .None
+    }
+}
+
+fn bootstrap_demo_tenant() needs { orvexa.effects.Db, orvexa.effects.Clock, orvexa.effects.Log } {
+    let slug_raw = "demo-clinic"
+    let slug = match (orvexa.domain.TenantSlug.parse(slug_raw)) {
+        .Some(s) => s,
+        .None => return,
+    }
+    let existing = try {
+        orvexa.effects.Db.tenant_by_slug(slug)?
+    } catch { _ => return }
+    if existing is .Some(_) { return }
+    let _ = try {
+        orvexa.pipeline.provision_tenant(slug_raw, "Demo Clinic", "demo-tenant-key-0123456789", orvexa.effects.Clock.now())?
+    } catch { _ => return }
+}
+
+/// Interactive admin console entry: `blood run orvexa.tui`.
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        orvexa.effects.Clock.Live,
+        orvexa.effects.Db.Memory,
+        orvexa.effects.AuditSink.Memory,
+        orvexa.effects.Log.Stdio,
+        orvexa.effects.Env.System,
+    } {
+        bootstrap_demo_tenant()
+        let config = tui.RunConfig { title: "Orvexa Admin" }
+        let rt = tui.Runtime.new<Msg>(100u16, 28u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16u64)
+        defer std.sync.Channel.release(inbox)
+        let state = load_snapshot()
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw_admin(s, mut v) },
+            { mut s, move msg => update_admin(mut s, msg) },
+            { _, ev, _ => on_admin_key(ev) },
+        )
+        if status == 0 { 0u8 } else { 1u8 }
+    }
+}
