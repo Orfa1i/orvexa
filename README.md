@@ -1,3 +1,9 @@
+<p align="center">
+  <img src="docs/assets/blood-logo.png" alt="Blood programming language logo" width="300">
+  <br>
+  <sub><b>Designed &amp; built with the Blood programming language</b></sub>
+</p>
+
 # Orvexa — Clinical Decision-Support Workstation in Blood
 
 **A multi-tenant clinical AI decision-support system, written end to end in the Blood programming language. It runs as a GPU-rendered desktop workstation, a WebAssembly client, a loopback JSON API and an operator TUI.**
