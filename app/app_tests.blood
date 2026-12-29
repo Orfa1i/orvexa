@@ -1,0 +1,104 @@
+namespace orvexa.app
+
+priv fn rendered_runs_text(w: ui.Scene<orvexa.ui_shared.WorkstationMsg>, sh: ui.Window) -> str {
+    let bytes: [u8] = if sh.core.fb.text.len() > 0u64 {
+        sh.core.fb.text.view_of()
+    } else {
+        w.slab.v.decl.bytes.view_of()
+    }
+    let out: str = ""
+    let rn = sh.core.fb.runs.len()
+    for i in 0u64..rn {
+        let r = sh.core.fb.runs[i]
+        let off = r.byte_off.to_u64()
+        let len = r.byte_len.to_u64()
+        if off + len <= bytes.len() && len > 0u64 {
+            if !out.is_empty() {
+                out.push("\n")
+            }
+            out.push(std.text.from_utf8_lossy(bytes[off..off + len]))
+        }
+    }
+    out
+}
+
+test "headless desktop keyboard navigation queue -> review -> signoff -> release" {
+    let s = orvexa.ui_shared.sample_workstation_state()
+    let w = ui.Scene.open<orvexa.ui_shared.WorkstationMsg>(128u64, 960.0, 720.0)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+
+    // Screen 1: Case Queue — no PHI chief complaint text rendered in queue rows
+    let k0 = w.step_with(s, mut sh, text, orvexa.ui_shared.draw)
+    assert !(k0 is ui.engine.FrameKind.Idle)
+    assert sh.core.fb.quads.len() > 0u64
+    assert sh.core.fb.runs.len() > 0u64
+    let q_txt = rendered_runs_text(w, sh)
+    assert q_txt.contains("Case Queue")
+    assert q_txt.contains("Cardiology agent")
+    assert q_txt.contains("Open Case")
+    assert !q_txt.contains("Substernal chest pressure")
+
+    // Move Down to Case #1002 (Neurology agent) and press Enter to open
+    w.input_with(mut s, .Key { key: .Down }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    w.input_with(mut s, .Key { key: .Enter }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    let _ = w.step_with(s, mut sh, text, orvexa.ui_shared.draw)
+    assert s.screen is .Review
+    let rev_txt = rendered_runs_text(w, sh)
+    assert rev_txt.contains("FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY")
+    assert rev_txt.contains("Neurology agent")
+    assert rev_txt.contains("Moderate confidence")
+    assert rev_txt.contains("PMID:37441009")
+    assert rev_txt.contains("Review & Sign")
+
+    // Edit note via v.field (`e` -> Commit -> `Enter` done editing)
+    w.input_with(mut s, .Key { key: .Char { ch: 'e' } }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    assert s.editing_note
+    let _ = w.step_with(s, mut sh, text, orvexa.ui_shared.draw)
+    let field_id = ui.key("root").child("amend_box").child("amend_field")
+    w.input_with(mut s, .Focus { id: field_id }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    w.input_with(mut s, .Commit { text: "Verify ABCD2 score", composed: false }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    assert s.amend_note == "Verify ABCD2 score"
+    w.input_with(mut s, .Key { key: .Enter }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    assert !s.editing_note
+    let _ = w.step_with(s, mut sh, text, orvexa.ui_shared.draw)
+
+    // Proceed to Screen 3: Sign-Off & Release
+    w.input_with(mut s, .Key { key: .Enter }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    let _ = w.step_with(s, mut sh, text, orvexa.ui_shared.draw)
+    assert s.screen is .SignOff
+    let sign_txt = rendered_runs_text(w, sh)
+    assert sign_txt.contains("FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY")
+    assert sign_txt.contains("Clinician Sign-Off & Release")
+    assert sign_txt.contains("EditedAndAccepted")
+    assert sign_txt.contains("Sign & Release")
+
+    // Airlock: Enter without Space attestation cannot release
+    w.input_with(mut s, .Key { key: .Enter }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    assert s.cases[1u64].lifecycle.state is .InReview
+
+    // Toggle attestation (Space) and Sign & Release (Enter)
+    w.input_with(mut s, .Key { key: .Space }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    w.input_with(mut s, .Key { key: .Enter }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    assert s.cases[1u64].lifecycle.state is .Released
+    assert s.cases[1u64].lifecycle.signature.is_some()
+}
+
+test "FakeShell headless reject path never releases case" {
+    let s = orvexa.ui_shared.sample_workstation_state()
+    let w = ui.Scene.open<orvexa.ui_shared.WorkstationMsg>(128u64, 960.0, 720.0)
+    let fake = ui.FakeShell {}
+
+    let _ = w.step_with(s, mut fake, ui.OutlineText {}, orvexa.ui_shared.draw)
+    assert fake.presented == 1u64
+    assert fake.quads > 0u64
+    assert fake.runs > 0u64
+
+    w.input_with(mut s, .Key { key: .Enter }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    assert s.screen is .Review
+    let _ = w.step_with(s, mut fake, ui.OutlineText {}, orvexa.ui_shared.draw)
+    w.input_with(mut s, .Key { key: .Char { ch: 'r' } }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+    assert s.screen is .Queue
+    assert s.cases[0u64].lifecycle.state is .Rejected
+    assert s.cases[0u64].lifecycle.signature.is_none()
+}

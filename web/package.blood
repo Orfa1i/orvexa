@@ -3,6 +3,7 @@ Package {
     version: "0.1.0"
     entry: "orvexa.web.main"
     caps: []
+    ffi: Ffi { symbols: ["orvexa_web_*"] }
     deps: [
         Dep { name: "orvexa.domain" }
         Dep { name: "orvexa.ui_shared" }

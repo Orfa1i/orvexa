@@ -1,5 +1,294 @@
 namespace orvexa.web
 
+/// Host session state stored in `std.hot` behind an opaque `u64` handle for WASM and tests.
+/// Runs the exact same `orvexa.ui_shared.draw` and `orvexa.ui_shared.on` over `ui.Window.headless`.
+pub struct WebAppHost {
+    pub state: orvexa.ui_shared.WorkstationState,
+    pub scene: ui.Scene<orvexa.ui_shared.WorkstationMsg>,
+    pub sh: ui.Window,
+    pub frame_bytes: Vec<u8>,
+}
+
+priv fn push_f32(mut b: std.bytes.Bytes, v: f32) {
+    let s: str = ""
+    s.push_f32_shortest(if std.f32.is_finite(v) { v } else { 0.0 })
+    b.push_str(s)
+}
+
+priv fn push_f16x4_json(mut b: std.bytes.Bytes, v: simd<f16, 4>) {
+    let arr = std.simd.f16x4.to_array(v)
+    b.push_byte('[')
+    push_f32(mut b, std.f16.to_f32(arr[0u64]))
+    b.push_byte(',')
+    push_f32(mut b, std.f16.to_f32(arr[1u64]))
+    b.push_byte(',')
+    push_f32(mut b, std.f16.to_f32(arr[2u64]))
+    b.push_byte(',')
+    push_f32(mut b, std.f16.to_f32(arr[3u64]))
+    b.push_byte(']')
+}
+
+priv fn push_f32x4_json(mut b: std.bytes.Bytes, v: simd<f32, 4>) {
+    let arr = std.simd.f32x4.to_array(v)
+    b.push_byte('[')
+    push_f32(mut b, arr[0u64])
+    b.push_byte(',')
+    push_f32(mut b, arr[1u64])
+    b.push_byte(',')
+    push_f32(mut b, arr[2u64])
+    b.push_byte(',')
+    push_f32(mut b, arr[3u64])
+    b.push_byte(']')
+}
+
+priv fn screen_name(scr: orvexa.ui_shared.WorkstationScreen) -> view str {
+    match scr {
+        .Queue => "Queue",
+        .Review => "Review",
+        .SignOff => "SignOff",
+    }
+}
+
+priv fn encode_frame_json(host: WebAppHost) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\"screen\":\"")
+    b.push_str(screen_name(host.state.screen))
+    b.push_str("\",\"selected_idx\":")
+    b.push_u64(host.state.selected_idx)
+    b.push_str(",\"case_count\":")
+    b.push_u64(host.state.cases.len())
+    b.push_str(",\"editing_note\":")
+    b.push_str(if host.state.editing_note { "true" } else { "false" })
+    b.push_str(",\"attestation_confirmed\":")
+    b.push_str(if host.state.attestation_confirmed { "true" } else { "false" })
+    b.push_str(",\"vw\":")
+    push_f32(mut b, host.scene.slab.v.vw)
+    b.push_str(",\"vh\":")
+    push_f32(mut b, host.scene.slab.v.vh)
+
+    // Quads from FrameBuffers
+    b.push_str(",\"quads\":[")
+    let qn = host.sh.core.fb.quads.len()
+    for qi in 0u64..qn {
+        if qi > 0u64 {
+            b.push_byte(',')
+        }
+        let q = host.sh.core.fb.quads[qi]
+        let rad = std.simd.f16x4.to_array(q.radii)
+        let brd = std.simd.f16x4.to_array(q.border)
+        b.push_str("{\"rect\":")
+        push_f32x4_json(mut b, q.rect)
+        b.push_str(",\"clip\":")
+        push_f32x4_json(mut b, q.clip)
+        b.push_str(",\"flags\":")
+        b.push_u64(q.flags.to_u64())
+        b.push_str(",\"r\":")
+        push_f32(mut b, std.f16.to_f32(rad[0u64]))
+        b.push_str(",\"bw\":")
+        push_f32(mut b, std.f16.to_f32(brd[0u64]))
+        b.push_str(",\"fill\":")
+        push_f16x4_json(mut b, q.fill)
+        b.push_str(",\"border\":")
+        push_f16x4_json(mut b, q.second_ink)
+        b.push_byte('}')
+    }
+
+    // TextRuns from FrameBuffers + UTF-8 source bytes
+    b.push_str("],\"runs\":[")
+    let text_bytes: [u8] = if host.sh.core.fb.text.len() > 0u64 {
+        host.sh.core.fb.text.view_of()
+    } else {
+        host.scene.slab.v.decl.bytes.view_of()
+    }
+    let rn = host.sh.core.fb.runs.len()
+    let emitted = 0u64
+    for ri in 0u64..rn {
+        let r = host.sh.core.fb.runs[ri]
+        let off = r.byte_off.to_u64()
+        let len = r.byte_len.to_u64()
+        if off + len > text_bytes.len() || len == 0u64 {
+            continue
+        }
+        if emitted > 0u64 {
+            b.push_byte(',')
+        }
+        emitted += 1u64
+        let txt = std.text.from_utf8_lossy(text_bytes[off..off + len])
+        let pt = r.size_milli.to_f32() / 64.0
+        b.push_str("{\"rect\":")
+        push_f32x4_json(mut b, r.rect)
+        b.push_str(",\"clip\":")
+        push_f32x4_json(mut b, r.clip)
+        b.push_str(",\"pt\":")
+        push_f32(mut b, pt)
+        b.push_str(",\"face\":")
+        b.push_u64(r.face.to_u64())
+        b.push_str(",\"align\":")
+        b.push_u64((r.align & 3u8).to_u64())
+        b.push_str(",\"rgba\":[")
+        b.push_u64(r.rgba[0u64].to_u64())
+        b.push_byte(',')
+        b.push_u64(r.rgba[1u64].to_u64())
+        b.push_byte(',')
+        b.push_u64(r.rgba[2u64].to_u64())
+        b.push_byte(',')
+        b.push_u64(r.rgba[3u64].to_u64())
+        b.push_str("],\"text\":")
+        std.json.push_str_with(mut b, txt, std.json.PutStrOptions {})
+        b.push_byte('}')
+    }
+    b.push_str("]}")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn step_and_encode(mut host: WebAppHost) -> u32 {
+    let _ = host.scene.step_with(host.state, mut host.sh, ui.OutlineText {}, orvexa.ui_shared.draw)
+    host.frame_bytes = encode_frame_json(host)
+    host.frame_bytes.len().to_u32()
+}
+
+priv fn decode_key_in(code: u32) -> ui.KeyIn {
+    if code == ui.tokens.KEY_TAB { return .Tab }
+    if code == ui.tokens.KEY_ENTER { return .Enter }
+    if code == ui.tokens.KEY_ESCAPE { return .Escape }
+    if code == ui.tokens.KEY_BACKSPACE { return .Backspace }
+    if code == 32u32 { return .Space }
+    if code == ui.tokens.KEY_INSERT { return .Insert }
+    if code == ui.tokens.KEY_DELETE { return .Delete }
+    if code == ui.tokens.KEY_HOME { return .Home }
+    if code == ui.tokens.KEY_END { return .End }
+    if code == ui.tokens.KEY_PAGE_UP { return .PageUp }
+    if code == ui.tokens.KEY_PAGE_DOWN { return .PageDown }
+    if code == ui.tokens.KEY_LEFT { return .Left }
+    if code == ui.tokens.KEY_RIGHT { return .Right }
+    if code == ui.tokens.KEY_UP { return .Up }
+    if code == ui.tokens.KEY_DOWN { return .Down }
+    if code >= ui.tokens.KEY_F1 && code < ui.tokens.KEY_F1 + 12u32 {
+        return .F { n: ((code - ui.tokens.KEY_F1) + 1u32).to_u8() }
+    }
+    .Char { ch: code }
+}
+
+priv fn decode_mods(mods: u32) -> ui.Mods {
+    ui.Mods {
+        shift: (mods & ui.tokens.MOD_SHIFT.to_u32()) != 0u32,
+        opt: (mods & ui.tokens.MOD_ALT.to_u32()) != 0u32,
+        ctrl: (mods & ui.tokens.MOD_CTRL.to_u32()) != 0u32,
+        cmd: (mods & ui.tokens.MOD_SUPER.to_u32()) != 0u32,
+    }
+}
+
+/// Creates a headless workstation session over `orvexa.ui_shared` and returns its opaque handle.
+pub fn web_init(w: f32, h: f32) -> u64 {
+    let vw = if w >= 320.0 && std.f32.is_finite(w) { w } else { 960.0 }
+    let vh = if h >= 240.0 && std.f32.is_finite(h) { h } else { 720.0 }
+    let host = WebAppHost {
+        state: orvexa.ui_shared.sample_workstation_state(),
+        scene: ui.Scene.open<orvexa.ui_shared.WorkstationMsg>(128u64, vw, vh),
+        sh: ui.Window.headless(.Dark),
+        frame_bytes: [],
+    }
+    let _ = step_and_encode(mut host)
+    match std.hot.try_box_new<WebAppHost>(move host) {
+        .Ok(handle) => handle,
+        .Err(_) => 0u64,
+    }
+}
+
+pub fn web_frame_len(handle: u64) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    std.hot.try_with_box<WebAppHost, u32>(handle, |h| h.frame_bytes.len().to_u32()) ?? 0u32
+}
+
+pub fn web_read_frame(handle: u64, mut out: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    std.hot.try_with_box<WebAppHost, u32>(handle, |h| {
+        let avail = h.frame_bytes.len()
+        let cap = out.len()
+        let n = if avail < cap { avail } else { cap }
+        for i in 0u64..n {
+            out[i] = h.frame_bytes[i]
+        }
+        n.to_u32()
+    }) ?? 0u32
+}
+
+pub fn web_key(handle: u64, key_code: u32, mods: u32) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    std.hot.try_with_box_mut<WebAppHost, u32>(handle, |mut h| {
+        let ev = ui.Input.Key { key: decode_key_in(key_code), mods: decode_mods(mods) }
+        h.scene.input_with(mut h.state, ev, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+        step_and_encode(mut h)
+    }) ?? 0u32
+}
+
+pub fn web_text(handle: u64, utf8: [u8]) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    std.hot.try_with_box_mut<WebAppHost, u32>(handle, |mut h| {
+        let txt = std.text.from_utf8_lossy(utf8)
+        let ev = ui.Input.Commit { text: move txt, composed: false }
+        h.scene.input_with(mut h.state, ev, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+        step_and_encode(mut h)
+    }) ?? 0u32
+}
+
+pub fn web_click(handle: u64, x: f32, y: f32) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    std.hot.try_with_box_mut<WebAppHost, u32>(handle, |mut h| {
+        h.scene.input_with(mut h.state, .Move { x, y }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+        h.scene.input_with(mut h.state, .Down { x, y }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+        h.scene.input_with(mut h.state, .Up { x, y }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+        step_and_encode(mut h)
+    }) ?? 0u32
+}
+
+pub fn web_resize(handle: u64, w: f32, h: f32) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    std.hot.try_with_box_mut<WebAppHost, u32>(handle, |mut host| {
+        let vw = if w >= 320.0 && std.f32.is_finite(w) { w } else { 960.0 }
+        let vh = if h >= 240.0 && std.f32.is_finite(h) { h } else { 720.0 }
+        host.scene.input_with(mut host.state, .Resize { width: vw, height: vh }, orvexa.ui_shared.draw, orvexa.ui_shared.on)
+        step_and_encode(mut host)
+    }) ?? 0u32
+}
+
+pub fn web_free(handle: u64) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    if std.hot.try_box_drop<WebAppHost>(handle) { 1u32 } else { 0u32 }
+}
+
+@export("orvexa_web_init")
+pub fn export_orvexa_web_init(w: f32, h: f32) -> u64 { web_init(w, h) }
+
+@export("orvexa_web_frame_len")
+pub fn export_orvexa_web_frame_len(handle: u64) -> u32 { web_frame_len(handle) }
+
+@export("orvexa_web_read_frame")
+pub fn export_orvexa_web_read_frame(handle: u64, mut out: [u8]) -> u32 { web_read_frame(handle, mut out) }
+
+@export("orvexa_web_key")
+pub fn export_orvexa_web_key(handle: u64, key_code: u32, mods: u32) -> u32 { web_key(handle, key_code, mods) }
+
+@export("orvexa_web_text")
+pub fn export_orvexa_web_text(handle: u64, utf8: [u8]) -> u32 { web_text(handle, utf8) }
+
+@export("orvexa_web_click")
+pub fn export_orvexa_web_click(handle: u64, x: f32, y: f32) -> u32 { web_click(handle, x, y) }
+
+@export("orvexa_web_resize")
+pub fn export_orvexa_web_resize(handle: u64, w: f32, h: f32) -> u32 { web_resize(handle, w, h) }
+
+@export("orvexa_web_free")
+pub fn export_orvexa_web_free(handle: u64) -> u32 { web_free(handle) }
+
+/// Entrypoint for native/WASI `blood check` & `wasm32-wasip1` verification; exercises the shared
+/// `orvexa.ui_shared` + `orvexa.domain` airlock transitions without host GUI dependencies.
+/// The browser client links the `@export("orvexa_web_*")` cdylib entrypoints (`wasm32-unknown --emit cdylib`).
 pub fn main() -> u8 {
-    0
+    let s = orvexa.ui_shared.sample_workstation_state()
+    orvexa.ui_shared.apply_msg(mut s, .OpenSelected)
+    orvexa.ui_shared.apply_msg(mut s, .BeginSignOff)
+    orvexa.ui_shared.apply_msg(mut s, .ToggleAttestation)
+    orvexa.ui_shared.apply_msg(mut s, .ConfirmSignAndRelease)
+    if s.cases[0u64].lifecycle.state is .Released { 0u8 } else { 1u8 }
 }

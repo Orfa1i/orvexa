@@ -2,7 +2,8 @@ Package {
     name: "orvexa.tui"
     version: "0.1.0"
     entry: "orvexa.tui.main"
-    caps: [.Env]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
     deps: [
         Dep { name: "orvexa.domain" }
         Dep { name: "orvexa.ui_shared" }

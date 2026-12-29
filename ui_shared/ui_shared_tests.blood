@@ -1,0 +1,40 @@
+namespace orvexa.ui_shared
+
+test "workstation state machine enforces queue -> review -> signoff -> released airlock" {
+    let s = sample_workstation_state()
+    assert s.screen is .Queue
+    assert s.cases.len() == 3u64
+    assert s.selected_idx == 0u64
+
+    apply_msg(mut s, .MoveDown)
+    assert s.selected_idx == 1u64
+    apply_msg(mut s, .OpenSelected)
+    assert s.screen is .Review
+
+    apply_msg(mut s, .SetAmendNote { text: "Repeat troponin at 3h" })
+    apply_msg(mut s, .BeginSignOff)
+    assert s.screen is .SignOff
+
+    // Airlock: cannot sign & release before clinician attestation.
+    apply_msg(mut s, .ConfirmSignAndRelease)
+    assert s.cases[1u64].lifecycle.state is .InReview
+
+    apply_msg(mut s, .ToggleAttestation)
+    apply_msg(mut s, .ConfirmSignAndRelease)
+    assert s.cases[1u64].lifecycle.state is .Released
+    assert s.cases[1u64].lifecycle.signature.is_some()
+    let .Some(sig) = s.cases[1u64].lifecycle.signature else {
+        assert false
+        return
+    }
+    assert sig.decision is .EditedAndAccepted
+}
+
+test "reject transitions case to Rejected without releasing" {
+    let s = sample_workstation_state()
+    apply_msg(mut s, .OpenSelected)
+    apply_msg(mut s, .RejectCase)
+    assert s.screen is .Queue
+    assert s.cases[0u64].lifecycle.state is .Rejected
+    assert s.cases[0u64].lifecycle.signature.is_none()
+}

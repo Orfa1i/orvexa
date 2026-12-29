@@ -1,0 +1,64 @@
+namespace orvexa.tui
+
+test "TestApp renders tenants, quarantined cases, and bt1_ replay tokens cleanly" {
+    let s = sample_ops_state()
+    let app = tui.TestApp.new<OpsMsg>(100u16, 28u16)
+
+    let n0 = app.draw { mut v => draw(s, mut v) }
+    assert n0 > 0u64
+    let t0 = app.text()
+    assert t0.contains("ORVEXA ADMIN OPS CONSOLE")
+    assert t0.contains("Multi-Tenant Queue Depth")
+    assert t0.contains("Enterprise-Acute")
+
+    // Navigate down in tenant table
+    let ev_down = terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut s, ev_down) is .Redraw
+    assert s.tenant_table.selected == 1u64
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert app.contains("Selected Tenant #2")
+
+    // Switch to Quarantined Cases tab ('2') and mark case #2041 for requeue
+    let k_2: u32 = '2'
+    let ev_tab2 = terminal.Event.Key { code: k_2, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut s, ev_tab2) is .Redraw
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert app.contains("Failed & Quarantined Cases")
+    assert app.contains("#2041")
+
+    let k_r: u32 = 'r'
+    let ev_r = terminal.Event.Key { code: k_r, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut s, ev_r) is .Redraw
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert app.contains("Requeued")
+
+    // Switch to bt1_ Replay Token Viewer ('3')
+    let k_3: u32 = '3'
+    let ev_tab3 = terminal.Event.Key { code: k_3, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut s, ev_tab3) is .Redraw
+    let _ = app.draw { mut v => draw(s, mut v) }
+    assert app.contains("bt1_seed000494_orvexa_airlock_release_guard")
+    assert app.contains("Seed: 494")
+
+    // Quit on 'q'
+    let k_q: u32 = 'q'
+    let ev_q = terminal.Event.Key { code: k_q, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut s, ev_q) is .Quit
+}
+
+test "v.text_untrusted neutralizes ANSI escape injection in external replay tokens" {
+    let s = sample_ops_state()
+    s.active_tab = .ReplayTokens
+    s.tokens[0u64] = ReplayTokenRow {
+        token: "bt1_evil\u{1b}[31mINJECTED",
+        seed: 777u64,
+        suite: "ext\u{1b}]2;hijack\u{7}",
+        summary: "clean summary",
+    }
+    let app = tui.TestApp.new<OpsMsg>(100u16, 28u16)
+    let _ = app.draw { mut v => draw(s, mut v) }
+    let rendered = app.text()
+    assert rendered.contains("bt1_evil")
+    assert !rendered.contains("\u{1b}[31m")
+    assert !rendered.contains("\u{1b}]2;")
+}

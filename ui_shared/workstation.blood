@@ -1,0 +1,830 @@
+namespace orvexa.ui_shared
+
+/// Canonical clinical decision-support safety notice displayed on all review & sign-off screens.
+pub const REVIEW_BANNER_TEXT: str = "FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY"
+
+/// Three screens of the ruthlessly plain Physician Workstation.
+@derive(Copy, Eq, Hash, Show)
+pub enum WorkstationScreen {
+    Queue,
+    Review,
+    SignOff,
+}
+
+/// One clinical case presented in the Physician Workstation.
+/// Intentionally does NOT derive `Show` because `patient_case`, `lifecycle`, and `assessment` hold `PhiText`.
+@derive(Eq)
+pub struct WorkstationCase {
+    pub patient_case: orvexa.domain.PatientCase,
+    pub lifecycle: orvexa.domain.CaseLifecycle,
+    pub specialty: orvexa.domain.Specialty,
+    pub agent_label: orvexa.domain.AgentLabel,
+    pub confidence: orvexa.domain.ConfidenceBand,
+    pub source_mask: orvexa.domain.SourceMask,
+    pub citations: Vec<orvexa.domain.Citation>,
+    pub retrieval_status: str,
+}
+
+/// Complete Physician Workstation UI state shared identically by native desktop (`orvexa.app`)
+/// and WASM web (`orvexa.web`). Intentionally does NOT derive `Show`.
+@derive(Eq)
+pub struct WorkstationState {
+    pub screen: WorkstationScreen = .Queue,
+    pub cases: Vec<WorkstationCase> = [],
+    pub selected_idx: u64 = 0u64,
+    pub clinician_id: orvexa.domain.ClinicianId,
+    pub next_sig_seq: u64 = 9001u64,
+    pub clock_ns: u64 = 1_735_488_000_000_000_000u64,
+    pub amend_note: str = "",
+    pub editing_note: bool = false,
+    pub attestation_confirmed: bool = false,
+    pub status_banner: str = "Keyboard: Up/Down select case, Enter opens Case",
+}
+
+/// UI messages emitted by `draw` and handled by `on` / `on_runner`.
+@derive(Eq, Show)
+pub enum WorkstationMsg {
+    SelectIdx { idx: u64 },
+    MoveUp,
+    MoveDown,
+    OpenSelected,
+    BackToQueue,
+    BackToReview,
+    ToggleEditNote,
+    SetAmendNote { text: str },
+    BeginSignOff,
+    RejectCase,
+    ToggleAttestation,
+    ConfirmSignAndRelease,
+}
+
+priv fn make_phi(raw: str) -> orvexa.domain.PhiText {
+    let red = std.Redacted.new(raw.clone())
+    if orvexa.domain.PhiText.from_redacted(move red) is .Some(p) {
+        return p
+    }
+    let fb = std.Redacted.new("redacted")
+    let .Some(p2) = orvexa.domain.PhiText.from_redacted(move fb) else {
+        let fb2 = std.Redacted.new("?")
+        return orvexa.domain.PhiText.from_redacted(move fb2) ?? make_phi("x")
+    }
+    p2
+}
+
+priv fn id_u64(n: orvexa.domain.NonZeroId) -> u64 {
+    n
+}
+
+priv struct SampleCaseText {
+    complaint: str,
+    notes: str,
+    summary_text: str,
+    icd_str: str,
+    retrieval_status: str,
+}
+
+priv fn make_sample_case(
+    case_num: u64,
+    tenant_num: u64,
+    patient_num: u64,
+    age_mo: u16,
+    hr: u16,
+    sys: u16,
+    dia: u16,
+    spo2: u8,
+    rr: u8,
+    temp_tc: u16,
+    specialty: orvexa.domain.Specialty,
+    confidence: orvexa.domain.ConfidenceBand,
+    source_mask: orvexa.domain.SourceMask,
+    citations: Vec<orvexa.domain.Citation>,
+    txt: SampleCaseText,
+) -> WorkstationCase {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(tenant_num))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(case_num))
+    let pid = orvexa.domain.PatientOpaqueId.new(orvexa.domain.NonZeroId(patient_num))
+    let agent = specialty.agent_label()
+    let vitals = orvexa.domain.Vitals {
+        heart_rate: orvexa.domain.HeartRateBpm(hr),
+        systolic_bp: orvexa.domain.SystolicMmHg(sys),
+        diastolic_bp: orvexa.domain.DiastolicMmHg(dia),
+        spo2: orvexa.domain.SpO2Pct(spo2),
+        resp_rate: orvexa.domain.RespRateBpm(rr),
+        temp_tenths_c: orvexa.domain.TempTenthsC(temp_tc),
+    }
+    let icd_opt = orvexa.domain.Icd10Code.check(txt.icd_str)
+    let pcase = orvexa.domain.PatientCase {
+        case_id: cid,
+        tenant_id: tid,
+        patient_id: pid,
+        age_months: orvexa.domain.AgeMonths(age_mo),
+        vitals,
+        chief_complaint: make_phi(txt.complaint),
+        clinical_notes: make_phi(txt.notes),
+        suspected_icd10: icd_opt,
+    }
+    let out = orvexa.domain.AssessmentOutput {
+        case_id: cid,
+        tenant_id: tid,
+        specialty,
+        agent_label: agent,
+        confidence,
+        source_mask,
+        citations: citations.clone(),
+        summary: make_phi(txt.summary_text),
+        for_clinician_review: true,
+        signature: .None,
+    }
+    let lc0 = orvexa.domain.CaseLifecycle.new(cid, tid)
+    let lc_res: Result<orvexa.domain.CaseLifecycle, orvexa.domain.DomainError> = try {
+        let l1 = lc0.transition(.Routed)?
+        let l2 = l1.transition(.Assigned, orvexa.domain.TransitionPayload { agent: .Some(agent) })?
+        let l3 = l2.transition(.Retrieving)?
+        let l4 = l3.transition(.Synthesized, orvexa.domain.TransitionPayload { assessment: .Some(out) })?
+        l4.transition(.InReview)?
+    }
+    let lc = (move lc_res).ok() ?? orvexa.domain.CaseLifecycle.new(cid, tid)
+
+    WorkstationCase {
+        patient_case: pcase,
+        lifecycle: lc,
+        specialty,
+        agent_label: agent,
+        confidence,
+        source_mask,
+        citations: citations.clone(),
+        retrieval_status: txt.retrieval_status.clone(),
+    }
+}
+
+priv fn ext_ref(raw: str) -> orvexa.domain.ExternalRefId {
+    if orvexa.domain.ExternalRefId.check(raw) is .Some(r) {
+        return r
+    }
+    orvexa.domain.ExternalRefId.check("REF:UNKNOWN") ?? ext_ref("REF:000")
+}
+
+/// Deterministic sample clinical queue for native desktop, WASM web, and offline tests.
+pub fn sample_workstation_state() -> WorkstationState {
+    let c1_cites: Vec<orvexa.domain.Citation> = [
+        orvexa.domain.Citation {
+            source: .PubMed,
+            external_id: ext_ref("PMID:38910214"),
+            icd10: orvexa.domain.Icd10Code.check("I21.0"),
+        },
+        orvexa.domain.Citation {
+            source: .OpenFda,
+            external_id: ext_ref("FDA:ASPIRIN-81MG"),
+        },
+        orvexa.domain.Citation {
+            source: .RxNorm,
+            external_id: ext_ref("RXNORM:1191"),
+        },
+    ]
+    let c2_cites: Vec<orvexa.domain.Citation> = [
+        orvexa.domain.Citation {
+            source: .PubMed,
+            external_id: ext_ref("PMID:37441009"),
+            icd10: orvexa.domain.Icd10Code.check("G45.9"),
+        },
+        orvexa.domain.Citation {
+            source: .ModelEndpoint,
+            external_id: ext_ref("MODEL:NEURO-V2"),
+        },
+    ]
+    let c3_cites: Vec<orvexa.domain.Citation> = [
+        orvexa.domain.Citation {
+            source: .PubMed,
+            external_id: ext_ref("PMID:39011820"),
+            icd10: orvexa.domain.Icd10Code.check("R06.0"),
+        },
+        orvexa.domain.Citation {
+            source: .OpenFda,
+            external_id: ext_ref("FDA:ALBUTEROL-HFA"),
+        },
+    ]
+
+    let cases: Vec<WorkstationCase> = [
+        make_sample_case(
+            1001u64, 1u64, 5001u64, 708u16,
+            108u16, 154u16, 94u16, 95u8, 22u8, 371u16,
+            .Cardiology, .High, orvexa.domain.SOURCE_MASK_ALL, c1_cites,
+            SampleCaseText {
+                complaint: "Substernal chest pressure radiating to left arm for 40 min",
+                notes: "Diaphoretic, serial troponin pending, 12-lead ECG ordered",
+                summary_text: "Acute coronary syndrome differential prioritized; recommend immediate serial troponin, 12-lead ECG review, and antiplatelet evaluation per clinician judgment.",
+                icd_str: "I21.0",
+                retrieval_status: "PubMed + openFDA + RxNorm + Model (4/4 sources)",
+            },
+        ),
+        make_sample_case(
+            1002u64, 1u64, 5002u64, 828u16,
+            82u16, 146u16, 86u16, 98u8, 16u8, 368u16,
+            .Neurology, .Moderate, orvexa.domain.SourceMask(11), c2_cites,
+            SampleCaseText {
+                complaint: "Transient right-sided arm weakness and slurred speech lasting 15 min",
+                notes: "Symptoms resolved prior to triage; ABCD2 stratification indicated",
+                summary_text: "Transient ischemic attack differential; recommend urgent non-contrast head CT and vascular imaging review (RxNorm source unavailable, confidence degraded to Moderate).",
+                icd_str: "G45.9",
+                retrieval_status: "PubMed + openFDA + Model (3/4 sources; RxNorm degraded)",
+            },
+        ),
+        make_sample_case(
+            1003u64, 2u64, 5003u64, 96u16,
+            124u16, 102u16, 64u16, 93u8, 30u8, 384u16,
+            .Paediatrics, .Moderate, orvexa.domain.SourceMask(13), c3_cites,
+            SampleCaseText {
+                complaint: "Audible expiratory wheeze and increased work of breathing",
+                notes: "8-year-old with known reactive airway history; nebulized beta-agonist response pending",
+                summary_text: "Acute paediatric bronchospasm evaluation; monitor pulse oximetry, work of breathing, and bronchodilator response under clinician oversight.",
+                icd_str: "R06.0",
+                retrieval_status: "PubMed + RxNorm + Model (3/4 sources; openFDA degraded)",
+            },
+        ),
+    ]
+
+    WorkstationState {
+        screen: .Queue,
+        cases,
+        selected_idx: 0u64,
+        clinician_id: orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(401u64)),
+        next_sig_seq: 9001u64,
+        clock_ns: 1_735_488_000_000_000_000u64,
+        amend_note: "",
+        editing_note: false,
+        attestation_confirmed: false,
+        status_banner: "Select a case (Up/Down) and press Enter to open.",
+    }
+}
+
+priv fn state_label(st: orvexa.domain.AssessmentState) -> view str {
+    match st {
+        .Intake => "Intake",
+        .Routed => "Routed",
+        .Assigned => "Assigned",
+        .Retrieving => "Retrieving",
+        .Synthesized => "Synthesized",
+        .InReview => "InReview",
+        .Rejected => "Rejected",
+        .Signed => "Signed",
+        .Released => "Released",
+        .Failed => "Failed",
+    }
+}
+
+priv fn confidence_label(band: orvexa.domain.ConfidenceBand) -> view str {
+    match band {
+        .High => "High confidence",
+        .Moderate => "Moderate confidence",
+        .Low => "Low confidence",
+        .Insufficient => "Insufficient confidence",
+    }
+}
+
+priv fn confidence_tone(band: orvexa.domain.ConfidenceBand) -> ui.kit.BadgeTone {
+    match band {
+        .High => .Ok,
+        .Moderate => .Warn,
+        .Low => .Danger,
+        .Insufficient => .Danger,
+    }
+}
+
+priv fn source_label(src: orvexa.domain.KnowledgeSource) -> view str {
+    match src {
+        .PubMed => "PubMed",
+        .OpenFda => "openFDA",
+        .RxNorm => "RxNorm",
+        .ModelEndpoint => "ModelEndpoint",
+    }
+}
+
+priv fn format_citation_line(c: orvexa.domain.Citation) -> str {
+    let s: str = ""
+    s.push(source_label(c.source))
+    s.push("  ")
+    s.push(c.external_id.as_str())
+    if c.icd10 is .Some(icd) {
+        s.push("  [ICD-10: ")
+        s.push(icd.as_str())
+        s.push("]")
+    }
+    if c.snomed is .Some(sn) {
+        s.push("  [SNOMED: ")
+        s.push(sn.as_str())
+        s.push("]")
+    }
+    s
+}
+
+priv fn selected_case_view(s: WorkstationState) -> Option<view WorkstationCase> from { s } {
+    s.cases.get_view(s.selected_idx)
+}
+
+priv fn draw_safety_banner(mut v: ui.View<WorkstationMsg>, t: ui.Theme) {
+    let warn_bg = ui.Color.from_rgb(0x451a03u32, 1.0)
+    let warn_border = ui.Color.from_rgb(0xd97706u32, 1.0)
+    let warn_fg = ui.Color.from_rgb(0xfef3c7u32, 1.0)
+    let st = v.style(ui.Style {
+        bg: .Some(warn_bg),
+        border_w: 1.0,
+        border: .Some(warn_border),
+        radius: 4.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    v.row("safety_banner", ui.Box { style: st, w: .Fill, h: .Hug, align: .Center }, |mut v| {
+        let txt_st = v.style(ui.Style {
+            font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+            color: .Some(warn_fg),
+        })
+        v.text("banner_text", REVIEW_BANNER_TEXT, txt_st)
+    })
+}
+
+priv fn draw_queue_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, t: ui.Theme) {
+
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD),
+        color: .Some(t.text),
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        color: .Some(t.muted),
+    })
+    v.col("hdr", ui.Box { gap: 4.0 }, |mut v| {
+        v.text("title", "Orvexa Physician Workstation — Case Queue", hdr_st)
+        let clin_u = id_u64(s.clinician_id.id())
+        v.text("subtitle", "Clinician #${clin_u}  |  ${s.cases.len()} cases in queue  |  ${s.status_banner}", sub_st)
+    })
+
+    let list_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        border_w: 1.0,
+        border: .Some(t.border),
+        radius: 6.0,
+        pad: ui.Insets.all(8.0),
+    })
+    v.col("queue_list", ui.Box { style: list_st, gap: 6.0 }, |mut v| {
+        let n = s.cases.len()
+        for i in 0u64..n {
+            let .Some(c) = s.cases.get_view(i) else { continue }
+            let active = i == s.selected_idx
+            let row_bg = if active { ui.Color.from_rgb(0x1f2937u32, 1.0) } else { t.bg }
+            let row_border = if active { t.accent } else { t.border }
+            let row_st = v.style(ui.Style {
+                bg: .Some(row_bg),
+                hover_bg: .Some(ui.Color.over_srgb(row_bg, t.text, 0.05)),
+                border_w: 1.0,
+                border: .Some(row_border),
+                radius: 4.0,
+                pad: ui.Insets.xy(12.0, 10.0),
+            })
+            let title_txt_st = v.style(ui.Style {
+                font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+                color: .Some(t.text),
+            })
+            let meta_txt_st = v.style(ui.Style {
+                font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+                color: .Some(t.muted),
+            })
+            v.row_ix(i, ui.Box { style: row_st, gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                v.on_click(.SelectIdx { idx: i })
+                v.col("left", ui.Box { w: .Fill, gap: 2.0 }, |mut v| {
+                    let marker = if active { "> " } else { "  " }
+                    let cid = id_u64(c.patient_case.case_id.id())
+                    let pid = id_u64(c.patient_case.patient_id.id())
+                    v.text("line1", "${marker}Case #${cid}  |  Patient #${pid}  |  ${orvexa.domain.AgentLabel.display(c.agent_label)}", title_txt_st)
+                    let hr = c.patient_case.vitals.heart_rate.to_u64()
+                    let sys = c.patient_case.vitals.systolic_bp.to_u64()
+                    let dia = c.patient_case.vitals.diastolic_bp.to_u64()
+                    let spo2 = c.patient_case.vitals.spo2.to_u64()
+                    v.text("line2", "State: ${state_label(c.lifecycle.state)}  |  ${confidence_label(c.confidence)}  |  HR ${hr}  BP ${sys}/${dia}  SpO2 ${spo2}%", meta_txt_st)
+                })
+                ui.kit.badge(mut v, "state_badge", state_label(c.lifecycle.state), if c.lifecycle.state is .Released { .Ok } else if c.lifecycle.state is .Rejected { .Danger } else { .Warn }, .Dark)
+            })
+        }
+    })
+
+    v.row("actions", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.text("keys", "Keys: Up/Down or j/k select   Enter open case", sub_st)
+        ui.kit.button(mut v, "open_case", "Open Case", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .OpenSelected)
+    })
+}
+
+priv fn draw_review_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, t: ui.Theme) {
+
+    draw_safety_banner(mut v, t)
+
+    let .Some(c) = selected_case_view(s) else {
+        v.text("empty", "No case selected.", ui.StyleId.none())
+        ui.kit.button(mut v, "back", "Back to Queue", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .BackToQueue)
+        return
+    }
+
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD),
+        color: .Some(t.text),
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM),
+        color: .Some(t.muted),
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        color: .Some(t.text),
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        border_w: 1.0,
+        border: .Some(t.border),
+        radius: 6.0,
+        pad: ui.Insets.all(12.0),
+    })
+
+    let cid = id_u64(c.patient_case.case_id.id())
+    let pid = id_u64(c.patient_case.patient_id.id())
+    let age_yrs = c.patient_case.age_months.to_u64() / 12u64
+
+    v.row("case_hdr", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.text("title", "Case #${cid} — Single-Case Review", hdr_st)
+        v.row("badges", ui.Box { w: .Hug, gap: 6.0, align: .Center }, |mut v| {
+            ui.kit.badge(mut v, "agent_badge", orvexa.domain.AgentLabel.display(c.agent_label).to_owned(), .Neutral, .Dark)
+            ui.kit.badge(mut v, "conf_badge", confidence_label(c.confidence).to_owned(), confidence_tone(c.confidence), .Dark)
+            ui.kit.badge(mut v, "st_badge", state_label(c.lifecycle.state).to_owned(), if c.lifecycle.state is .Released { .Ok } else if c.lifecycle.state is .Rejected { .Danger } else { .Warn }, .Dark)
+        })
+    })
+
+    v.col("patient_box", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
+        let vt = c.patient_case.vitals
+        let t_whole = vt.temp_tenths_c.to_u64() / 10u64
+        let t_frac = vt.temp_tenths_c.to_u64() % 10u64
+        v.text("meta", "Patient #${pid}  |  Age: ${age_yrs}y (${c.patient_case.age_months.to_u64()}m)  |  HR ${vt.heart_rate.to_u64()}  BP ${vt.systolic_bp.to_u64()}/${vt.diastolic_bp.to_u64()}  SpO2 ${vt.spo2.to_u64()}%  RR ${vt.resp_rate.to_u64()}  Temp ${t_whole}.${t_frac}C", body_st)
+        v.text("complaint_lbl", "Chief Complaint & Triage Notes (Clinician View)", lbl_st)
+        v.text("complaint", orvexa.domain.PhiText.expose_view(c.patient_case.chief_complaint).to_owned(), body_st)
+        v.text("notes", orvexa.domain.PhiText.expose_view(c.patient_case.clinical_notes).to_owned(), lbl_st)
+    })
+
+    v.col("assessment_box", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
+        v.text("agent_lbl", "Decision-Support Synthesis (${orvexa.domain.AgentLabel.display(c.agent_label)})", lbl_st)
+        let summary_view: view str = match c.lifecycle.assessment {
+            .Some(a) => orvexa.domain.PhiText.expose_view(a.summary),
+            .None => "No synthesized assessment available.",
+        }
+        v.text("summary", summary_view.to_owned(), body_st)
+        v.text("sources_lbl", "Evidence Retrieval: ${c.retrieval_status}", lbl_st)
+        let cn = c.citations.len()
+        for j in 0u64..cn {
+            if c.citations.get_view(j) is .Some(cit) {
+                v.text("cite_${j}", format_citation_line(cit), body_st)
+            }
+        }
+    })
+
+    v.col("amend_box", ui.Box { style: panel_st, gap: 6.0 }, |mut v| {
+        v.row("amend_hdr", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            v.text("amend_lbl", "Clinician Amendment Note (optional before signing)", lbl_st)
+            ui.kit.button(mut v, "toggle_edit", if s.editing_note { "Done Editing" } else { "Edit Note [e]" }, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .ToggleEditNote)
+        })
+        if s.editing_note {
+            v.field("amend_field", "Amendment", s.amend_note, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), font: .Some(ui.Font.body()) }, |move text| .SetAmendNote { text: move text })
+        } else {
+            let preview = if s.amend_note.is_empty() { "(none — press e or Edit Note to amend)" } else { s.amend_note }
+            v.text("amend_preview", preview, body_st)
+        }
+    })
+
+    let is_locked = c.lifecycle.state.is_signed_or_released()
+    v.row("actions", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        v.row("left_btns", ui.Box { w: .Hug, gap: 8.0, align: .Center }, |mut v| {
+            ui.kit.button(mut v, "back_btn", "Back [Esc]", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, .Dark, .BackToQueue)
+            if !is_locked {
+                ui.kit.button(mut v, "reject_btn", "Reject [r]", ui.kit.ButtonStyle { kind: .Danger, size: .Md }, .Dark, .RejectCase)
+            }
+        })
+        if is_locked {
+            v.text("locked_msg", "Case already ${state_label(c.lifecycle.state)} (immutable).", lbl_st)
+        } else {
+            ui.kit.button(mut v, "review_sign_btn", "Review & Sign", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .BeginSignOff)
+        }
+    })
+}
+
+priv fn draw_signoff_screen(s: WorkstationState, mut v: ui.View<WorkstationMsg>, t: ui.Theme) {
+
+    draw_safety_banner(mut v, t)
+
+    let .Some(c) = selected_case_view(s) else {
+        v.text("empty", "No case selected.", ui.StyleId.none())
+        ui.kit.button(mut v, "back", "Back to Queue", ui.kit.ButtonStyle { kind: .Primary }, .Dark, .BackToQueue)
+        return
+    }
+
+    let hdr_st = v.style(ui.Style {
+        font: ui.Font.sized(17.0, ui.FACE_SEMIBOLD),
+        color: .Some(t.text),
+    })
+    let lbl_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        color: .Some(t.muted),
+    })
+    let body_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+        color: .Some(t.text),
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.surface),
+        border_w: 1.0,
+        border: .Some(t.border),
+        radius: 6.0,
+        pad: ui.Insets.all(14.0),
+    })
+
+    let cid = id_u64(c.patient_case.case_id.id())
+    let clin_u = id_u64(s.clinician_id.id())
+    let decision_txt = if s.amend_note.trim().is_empty() { "Accepted" } else { "EditedAndAccepted" }
+    let released = c.lifecycle.state is .Released
+
+    v.text("title", "Case #${cid} — Clinician Sign-Off & Release", hdr_st)
+
+    v.col("sign_card", ui.Box { style: panel_st, gap: 8.0 }, |mut v| {
+        v.text("agent_line", "Specialist Agent: ${orvexa.domain.AgentLabel.display(c.agent_label)}  |  ${confidence_label(c.confidence)}", body_st)
+        v.text("clinician_line", "Signing Clinician: #${clin_u}  |  Decision: ${decision_txt}  |  State: ${state_label(c.lifecycle.state)}", body_st)
+        if !s.amend_note.trim().is_empty() {
+            v.text("amend_line", "Amended Note: ${s.amend_note}", body_st)
+        }
+        v.text("airlock_note", "Airlock Rule: Assessments cannot reach Released without an explicit clinician signature.", lbl_st)
+
+        let toggle_bg = if s.attestation_confirmed { ui.Color.from_rgb(0x14532du32, 1.0) } else { t.bg }
+        let toggle_border = if s.attestation_confirmed { ui.Color.from_rgb(0x22c55eu32, 1.0) } else { t.border }
+        let toggle_st = v.style(ui.Style {
+            bg: .Some(toggle_bg),
+            border_w: 1.0,
+            border: .Some(toggle_border),
+            radius: 4.0,
+            pad: ui.Insets.xy(10.0, 8.0),
+        })
+        v.row("attest_row", ui.Box { style: toggle_st, align: .Center }, |mut v| {
+            v.on_click(.ToggleAttestation)
+            let mark = if s.attestation_confirmed { "[x]" } else { "[ ]" }
+            v.text("attest_lbl", "${mark} I confirm independent clinical review and authorize release [Space]", body_st)
+        })
+    })
+
+    v.text("status", s.status_banner, lbl_st)
+
+    v.row("actions", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+        if released {
+            v.text("done_note", "Record signed & released (immutable).", lbl_st)
+            ui.kit.button(mut v, "return_queue_btn", "Return to Queue", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, .Dark, .BackToQueue)
+        } else {
+            ui.kit.button(mut v, "back_btn", "Back to Review [Esc]", ui.kit.ButtonStyle { kind: .Ghost, size: .Md }, .Dark, .BackToReview)
+            ui.kit.button(
+                mut v,
+                "sign_release_btn",
+                "Sign & Release",
+                ui.kit.ButtonStyle { kind: .Primary, size: .Md, disabled: !s.attestation_confirmed },
+                .Dark,
+                .ConfirmSignAndRelease,
+            )
+        }
+    })
+}
+
+/// Shared `pkg/ui` `draw` function compiled into both native `orvexa.app` and WASM `orvexa.web`.
+/// Window-level `v.key` shortcuts are declared at `depth == 0` (`k.scope == Id.none()`) so
+/// `pkg/ui/routing/authority.blood` keeps them mounted across screen transitions (see DECISIONS.md D-008).
+pub fn draw(s: WorkstationState, mut v: ui.View<WorkstationMsg>) {
+    match s.screen {
+        .Queue => {
+            v.key(ui.KeyIn.Up, ui.Mods {}, .MoveUp)
+            v.key(ui.KeyIn.Down, ui.Mods {}, .MoveDown)
+            v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods {}, .MoveUp)
+            v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods {}, .MoveDown)
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .OpenSelected)
+        }
+        .Review => {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToQueue)
+            if !s.editing_note {
+                v.key(ui.KeyIn.Enter, ui.Mods {}, .BeginSignOff)
+                v.key(ui.KeyIn.Char { ch: 'e' }, ui.Mods {}, .ToggleEditNote)
+                v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .RejectCase)
+            } else {
+                v.key(ui.KeyIn.Enter, ui.Mods {}, .ToggleEditNote)
+            }
+            v.key(ui.KeyIn.F { n: 8u8 }, ui.Mods {}, .RejectCase)
+        }
+        .SignOff => {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .BackToReview)
+            v.key(ui.KeyIn.Space, ui.Mods {}, .ToggleAttestation)
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .ConfirmSignAndRelease)
+        }
+    }
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style {
+        bg: .Some(t.bg),
+        pad: ui.Insets.all(20.0),
+    })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }, |mut v| {
+        match s.screen {
+            .Queue => draw_queue_screen(s, mut v, t),
+            .Review => draw_review_screen(s, mut v, t),
+            .SignOff => draw_signoff_screen(s, mut v, t),
+        }
+    })
+}
+
+priv fn build_amended_summary(orig: orvexa.domain.PhiText, note: str) -> orvexa.domain.PhiText {
+    let combined = std.text.with_capacity(orvexa.domain.PhiText.expose_view(orig).len() + note.len() + 24u64)
+    combined.push(orvexa.domain.PhiText.expose_view(orig))
+    combined.push(" [Clinician Note: ")
+    combined.push(note.trim())
+    combined.push("]")
+    let red = std.Redacted.new(combined)
+    orvexa.domain.PhiText.from_redacted(move red) ?? orig
+}
+
+priv fn sign_and_release_case(mut s: WorkstationState) {
+    let idx = s.selected_idx
+    if idx >= s.cases.len() {
+        return
+    }
+    let .Some(c) = s.cases.get_view(idx) else { return }
+    let cid_u = id_u64(c.patient_case.case_id.id())
+    if c.lifecycle.state is .Released {
+        s.screen = .Queue
+        s.status_banner = "Case #${cid_u} already released."
+        return
+    }
+    if !s.attestation_confirmed {
+        s.status_banner = "Clinician attestation required before Sign & Release (press Space)."
+        return
+    }
+    let sig_id = orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(s.next_sig_seq))
+    s.next_sig_seq += 1u64
+    s.clock_ns += 1_000_000u64
+    let trimmed = s.amend_note.trim()
+    let decision: orvexa.domain.ReviewDecision = if trimmed.is_empty() { .Accepted } else { .EditedAndAccepted }
+    let sig = orvexa.domain.SignatureRecord {
+        signature_id: sig_id,
+        clinician_id: s.clinician_id,
+        signed_at_ns: orvexa.domain.EpochNs(s.clock_ns),
+        decision,
+    }
+    let edited_opt: Option<orvexa.domain.AssessmentOutput> = if trimmed.is_empty() {
+        .None
+    } else {
+        match c.lifecycle.assessment {
+            .Some(orig_out) => .Some(orvexa.domain.AssessmentOutput {
+                summary: build_amended_summary(orig_out.summary, trimmed),
+                signature: .Some(sig),
+                ..orig_out.clone()
+            }),
+            .None => .None,
+        }
+    }
+    let lc_copy = c.lifecycle.clone()
+    let signed_res = try {
+        lc_copy.transition(.Signed, orvexa.domain.TransitionPayload {
+            assessment: edited_opt,
+            signature: .Some(sig),
+        })?
+    } catch {
+        err => {
+            s.status_banner = "Sign rejected by domain airlock: ${err}"
+            return
+        },
+    }
+    let released_res = try {
+        signed_res.transition(.Released)?
+    } catch {
+        err => {
+            s.status_banner = "Release rejected by domain airlock: ${err}"
+            return
+        },
+    }
+    let updated = WorkstationCase {
+        lifecycle: released_res,
+        ..c.to_owned()
+    }
+    s.cases[idx] = updated
+    s.attestation_confirmed = false
+    s.editing_note = false
+    s.status_banner = "Case #${cid_u} signed & released (immutable)."
+}
+
+priv fn reject_selected_case(mut s: WorkstationState) {
+    let idx = s.selected_idx
+    if idx >= s.cases.len() {
+        return
+    }
+    let .Some(c) = s.cases.get_view(idx) else { return }
+    let cid_u = id_u64(c.patient_case.case_id.id())
+    if c.lifecycle.state.is_signed_or_released() {
+        s.status_banner = "Signed/Released record is immutable."
+        return
+    }
+    let sig_id = orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(s.next_sig_seq))
+    s.next_sig_seq += 1u64
+    s.clock_ns += 1_000_000u64
+    let sig = orvexa.domain.SignatureRecord {
+        signature_id: sig_id,
+        clinician_id: s.clinician_id,
+        signed_at_ns: orvexa.domain.EpochNs(s.clock_ns),
+        decision: .Rejected,
+    }
+    let lc_copy = c.lifecycle.clone()
+    let rej_res = try {
+        lc_copy.transition(.Rejected, orvexa.domain.TransitionPayload {
+            signature: .Some(sig),
+        })?
+    } catch {
+        err => {
+            s.status_banner = "Reject failed: ${err}"
+            return
+        },
+    }
+    s.cases[idx] = WorkstationCase { lifecycle: rej_res, ..c.to_owned() }
+    s.screen = .Queue
+    s.editing_note = false
+    s.attestation_confirmed = false
+    s.status_banner = "Case #${cid_u} rejected (returned for re-routing)."
+}
+
+/// Applies one `WorkstationMsg` to `s` (shared pure state transition core).
+pub fn apply_msg(mut s: WorkstationState, move msg: WorkstationMsg) {
+    match move msg {
+        .SelectIdx { idx } => {
+            if idx < s.cases.len() {
+                s.selected_idx = idx
+            }
+        }
+        .MoveUp => {
+            if s.selected_idx > 0u64 {
+                s.selected_idx -= 1u64
+            }
+        }
+        .MoveDown => {
+            if s.selected_idx + 1u64 < s.cases.len() {
+                s.selected_idx += 1u64
+            }
+        }
+        .OpenSelected => {
+            if s.cases.get_view(s.selected_idx) is .Some(c) {
+                s.screen = .Review
+                s.editing_note = false
+                s.attestation_confirmed = false
+                s.amend_note = ""
+                let cid_u = id_u64(c.patient_case.case_id.id())
+                s.status_banner = "Reviewing Case #${cid_u}"
+            }
+        }
+        .BackToQueue => {
+            s.screen = .Queue
+            s.editing_note = false
+            s.attestation_confirmed = false
+        }
+        .BackToReview => {
+            s.screen = .Review
+            s.attestation_confirmed = false
+        }
+        .ToggleEditNote => {
+            s.editing_note = !s.editing_note
+        }
+        .SetAmendNote { text } => {
+            s.amend_note = move text
+        }
+        .BeginSignOff => {
+            if s.cases.get_view(s.selected_idx) is .Some(c) {
+                if !c.lifecycle.state.is_signed_or_released() {
+                    s.screen = .SignOff
+                    s.editing_note = false
+                    s.attestation_confirmed = false
+                }
+            }
+        }
+        .RejectCase => reject_selected_case(mut s),
+        .ToggleAttestation => {
+            s.attestation_confirmed = !s.attestation_confirmed
+        }
+        .ConfirmSignAndRelease => sign_and_release_case(mut s),
+    }
+}
+
+/// `Scene.input_with` / `ui.run` / WASM callback adapter.
+pub fn on(mut s: WorkstationState, move msg: WorkstationMsg, move cmds: ui.Cmds<WorkstationMsg>) -> ui.Cmds<WorkstationMsg> {
+    let was_editing = s.editing_note
+    apply_msg(mut s, move msg)
+    if !was_editing && s.editing_note {
+        cmds.focus(ui.key("root").child("amend_box").child("amend_field"))
+    }
+    move cmds
+}
+
+/// `ui.app.run` callback adapter for native desktop (`orvexa.app`).
+pub fn on_runner(mut s: WorkstationState, move msg: WorkstationMsg, mut cmds: ui.Cmds<WorkstationMsg>) {
+    let was_editing = s.editing_note
+    apply_msg(mut s, move msg)
+    if !was_editing && s.editing_note {
+        cmds.focus(ui.key("root").child("amend_box").child("amend_field"))
+    }
+}

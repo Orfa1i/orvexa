@@ -1,5 +1,404 @@
 namespace orvexa.tui
 
+/// Active tab in the Orvexa Admin Operator Console.
+@derive(Copy, Eq, Hash, Show)
+pub enum OpsTab {
+    Tenants,
+    Quarantined,
+    ReplayTokens,
+}
+
+/// Multi-tenant queue depth row (strictly PHI-free operational counts).
+pub struct TenantQueueRow {
+    pub tenant_id: orvexa.domain.TenantId,
+    pub tier: str,
+    pub queued: u64,
+    pub in_review: u64,
+    pub failed: u64,
+    pub status: str,
+}
+
+/// Failed or quarantined clinical case summary (strictly PHI-free).
+pub struct QuarantinedCaseRow {
+    pub case_id: orvexa.domain.CaseId,
+    pub tenant_id: orvexa.domain.TenantId,
+    pub state: orvexa.domain.AssessmentState,
+    pub retries: orvexa.domain.RetryCount,
+    pub reason: str,
+    pub requeued: bool = false,
+}
+
+/// Captured `bt1_` property/simulation replay token entry (untrusted external metadata sanitized on render).
+pub struct ReplayTokenRow {
+    pub token: str,
+    pub seed: u64,
+    pub suite: str,
+    pub summary: str,
+}
+
+/// Complete state of the Orvexa Admin Operator TUI.
+pub struct OpsState {
+    pub active_tab: OpsTab = .Tenants,
+    pub tenants: Vec<TenantQueueRow> = [],
+    pub tenant_table: tui.kit.TableState = tui.kit.TableState.new(),
+    pub quarantined: Vec<QuarantinedCaseRow> = [],
+    pub quarantined_table: tui.kit.TableState = tui.kit.TableState.new(),
+    pub tokens: Vec<ReplayTokenRow> = [],
+    pub token_table: tui.kit.TableState = tui.kit.TableState.new(),
+    pub status_line: str = "Ready (PHI-free operator view)",
+}
+
+/// Messages dispatched by the TUI widgets.
+@derive(Copy, Eq, Show)
+pub enum OpsMsg {
+    SelectTab { tab: OpsTab },
+    RequeueSelected,
+    RefreshMetrics,
+}
+
+priv fn id_u64(n: orvexa.domain.NonZeroId) -> u64 {
+    n
+}
+
+/// Builds deterministic initial operator console data (strictly PHI-free).
+pub fn sample_ops_state() -> OpsState {
+    let tenants: Vec<TenantQueueRow> = [
+        TenantQueueRow {
+            tenant_id: orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(1u64)),
+            tier: "Enterprise-Acute",
+            queued: 14u64,
+            in_review: 5u64,
+            failed: 1u64,
+            status: "Healthy",
+        },
+        TenantQueueRow {
+            tenant_id: orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(2u64)),
+            tier: "Regional-Clinic",
+            queued: 8u64,
+            in_review: 3u64,
+            failed: 2u64,
+            status: "Degraded (RxNorm)",
+        },
+        TenantQueueRow {
+            tenant_id: orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(3u64)),
+            tier: "Paediatric-Net",
+            queued: 4u64,
+            in_review: 2u64,
+            failed: 0u64,
+            status: "Healthy",
+        },
+    ]
+
+    let quarantined: Vec<QuarantinedCaseRow> = [
+        QuarantinedCaseRow {
+            case_id: orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(2041u64)),
+            tenant_id: orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(1u64)),
+            state: .Failed,
+            retries: orvexa.domain.RetryCount(2u8),
+            reason: "ModelEndpoint HTTP 503 timeout after backoff",
+        },
+        QuarantinedCaseRow {
+            case_id: orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(2088u64)),
+            tenant_id: orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(2u64)),
+            state: .Failed,
+            retries: orvexa.domain.RetryCount(5u8),
+            reason: "RetryBudgetExhausted at Retrieving (PubMed + openFDA)",
+        },
+        QuarantinedCaseRow {
+            case_id: orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(2095u64)),
+            tenant_id: orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(2u64)),
+            state: .Rejected,
+            retries: orvexa.domain.RetryCount(1u8),
+            reason: "Clinician rejected synthesis; awaiting re-route",
+        },
+    ]
+
+    let tokens: Vec<ReplayTokenRow> = [
+        ReplayTokenRow {
+            token: "bt1_seed000494_orvexa_airlock_release_guard",
+            seed: 494u64,
+            suite: "orvexa.verify.Conform",
+            summary: "Caught post-sign assessment edit mutant (D-006)",
+        },
+        ReplayTokenRow {
+            token: "bt1_seed000107_orvexa_knowledge_partial_rxnorm",
+            seed: 107u64,
+            suite: "orvexa.pipeline.KnowledgeDegrade",
+            summary: "Verified ConfidenceBand degrades High -> Moderate on 3/4 sources",
+        },
+        ReplayTokenRow {
+            token: "bt1_seed000319_orvexa_tenant_scope_isolation",
+            seed: 319u64,
+            suite: "orvexa.store.TenantIsolation",
+            summary: "Confirmed zero cross-tenant leakage across 512 random tenant pairs",
+        },
+    ]
+
+    OpsState {
+        tenants,
+        quarantined,
+        tokens,
+    }
+}
+
+priv fn total_queued(s: OpsState) -> u64 {
+    let sum = 0u64
+    for t in s.tenants {
+        sum += t.queued
+    }
+    sum
+}
+
+priv fn total_failed(s: OpsState) -> u64 {
+    let sum = 0u64
+    for t in s.tenants {
+        sum += t.failed
+    }
+    sum
+}
+
+priv fn draw_tenants_tab(s: OpsState, mut v: tui.View<OpsMsg>) {
+    let th = v.theme()
+    let cols: Vec<tui.kit.TableCol> = [
+        tui.kit.TableCol { title: "Tenant", width: .fixed(10) },
+        tui.kit.TableCol { title: "Tier", width: .fixed(18) },
+        tui.kit.TableCol { title: "Queued", width: .fixed(8), align: .End },
+        tui.kit.TableCol { title: "Review", width: .fixed(8), align: .End },
+        tui.kit.TableCol { title: "Failed", width: .fixed(8), align: .End },
+        tui.kit.TableCol { title: "Status", width: .Fill },
+    ]
+    tui.kit.panel(mut v, "tenants_panel", "Multi-Tenant Queue Depth", tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
+        tui.kit.table_header(mut v, "tenant_hdr", cols, s.tenant_table, 1)
+        let n = s.tenants.len()
+        for i in 0u64..n {
+            let row = s.tenants[i]
+            let sel = i == s.tenant_table.selected
+            let fg = if sel { th.accent.foreground } else { th.text.foreground }
+            let tid_u = id_u64(row.tenant_id.id())
+            tui.kit.table_row(mut v, i, sel, 1) { v =>
+                tui.kit.table_cell(mut v, "#${tid_u}", cols[0u64], fg, 0u16)
+                v.text_untrusted(row.tier, width: cols[1u64].width, height: .fixed(1), foreground: fg)
+                tui.kit.table_cell(mut v, "${row.queued}", cols[2u64], fg, 0u16)
+                tui.kit.table_cell(mut v, "${row.in_review}", cols[3u64], fg, 0u16)
+                tui.kit.table_cell(mut v, "${row.failed}", cols[4u64], if row.failed > 0u64 { th.warn.foreground } else { fg }, 0u16)
+                v.text_untrusted(row.status, width: cols[5u64].width, height: .fixed(1), foreground: fg)
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        if s.tenant_table.selected < s.tenants.len() {
+            let cur = s.tenants[s.tenant_table.selected]
+            let tid_u = id_u64(cur.tenant_id.id())
+            v.text("Selected Tenant #${tid_u}: Queued=${cur.queued}  InReview=${cur.in_review}  Failed=${cur.failed}  (Airlock=Enforced)", foreground: th.quiet.foreground)
+        }
+    }
+}
+
+priv fn state_name(st: orvexa.domain.AssessmentState) -> view str {
+    match st {
+        .Intake => "Intake",
+        .Routed => "Routed",
+        .Assigned => "Assigned",
+        .Retrieving => "Retrieving",
+        .Synthesized => "Synthesized",
+        .InReview => "InReview",
+        .Rejected => "Rejected",
+        .Signed => "Signed",
+        .Released => "Released",
+        .Failed => "Failed",
+    }
+}
+
+priv fn draw_quarantined_tab(s: OpsState, mut v: tui.View<OpsMsg>) {
+    let th = v.theme()
+    let cols: Vec<tui.kit.TableCol> = [
+        tui.kit.TableCol { title: "CaseId", width: .fixed(10) },
+        tui.kit.TableCol { title: "Tenant", width: .fixed(8) },
+        tui.kit.TableCol { title: "State", width: .fixed(10) },
+        tui.kit.TableCol { title: "Retries", width: .fixed(8), align: .End },
+        tui.kit.TableCol { title: "Non-PHI Failure Reason", width: .Fill },
+    ]
+    tui.kit.panel(mut v, "quarantine_panel", "Failed & Quarantined Cases", tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
+        tui.kit.table_header(mut v, "q_hdr", cols, s.quarantined_table, 1)
+        let n = s.quarantined.len()
+        for i in 0u64..n {
+            let row = s.quarantined[i]
+            let sel = i == s.quarantined_table.selected
+            let fg = if sel { th.accent.foreground } else { th.text.foreground }
+            let cid_u = id_u64(row.case_id.id())
+            let tid_u = id_u64(row.tenant_id.id())
+            let st_str = if row.requeued { "Requeued" } else { state_name(row.state).to_owned() }
+            tui.kit.table_row(mut v, i, sel, 1) { v =>
+                tui.kit.table_cell(mut v, "#${cid_u}", cols[0u64], fg, 0u16)
+                tui.kit.table_cell(mut v, "#${tid_u}", cols[1u64], fg, 0u16)
+                tui.kit.table_cell(mut v, st_str, cols[2u64], th.danger.foreground, 0u16)
+                tui.kit.table_cell(mut v, "${row.retries.to_u64()}/5", cols[3u64], fg, 0u16)
+                v.text_untrusted(row.reason, width: cols[4u64].width, height: .fixed(1), foreground: fg)
+            }
+        }
+        v.row_keyed("q_actions", width: .Fill, gap: 2) { v =>
+            v.button("requeue_btn", "Mark Requeue [r]", .RequeueSelected, emphasis: .Primary)
+            v.button("refresh_btn", "Refresh", .RefreshMetrics)
+        }
+    }
+}
+
+priv fn draw_tokens_tab(s: OpsState, mut v: tui.View<OpsMsg>) {
+    let th = v.theme()
+    tui.kit.panel(mut v, "tokens_panel", "bt1_ Deterministic Replay Token Viewer", tui.Box { width: .Fill, height: .Fill, gap: 1 }) { v =>
+        let n = s.tokens.len()
+        for i in 0u64..n {
+            let tok = s.tokens[i]
+            let sel = i == s.token_table.selected
+            let row_bg = if sel { th.selected } else { th.base }
+            v.row_keyed("tok_${i}", width: .Fill, gap: 1, background: row_bg, padding: .x(1)) { v =>
+                let mark = if sel { ">" } else { " " }
+                v.text("${mark}", width: .fixed(2), foreground: th.accent.foreground, bold: true)
+                v.text_untrusted(tok.token, width: .Fill, foreground: th.accent.foreground)
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        if s.token_table.selected < s.tokens.len() {
+            let cur = s.tokens[s.token_table.selected]
+            tui.kit.card(mut v, "tok_detail", tui.Box { width: .Fill, gap: 0 }) { v =>
+                v.text("Seed: ${cur.seed}", foreground: th.text.foreground, bold: true)
+                v.text_untrusted(cur.suite, foreground: th.link.foreground)
+                v.text_untrusted(cur.summary, foreground: th.quiet.foreground)
+                v.text_untrusted("CLI: blood test --replay ${cur.token}", foreground: th.ok.foreground)
+            }
+        }
+    }
+}
+
+/// Renders the complete Orvexa Admin Operator Console into `tui.View<OpsMsg>`.
+pub fn draw(s: OpsState, mut v: tui.View<OpsMsg>) {
+    let th = v.theme()
+    let tab_items: Vec<tui.kit.TabItem> = [
+        tui.kit.TabItem { label: "1:Tenants & Queues" },
+        tui.kit.TabItem { label: "2:Quarantined (${s.quarantined.len()})" },
+        tui.kit.TabItem { label: "3:bt1_ Replay Tokens" },
+    ]
+    let active_ix: u64 = match s.active_tab {
+        .Tenants => 0u64,
+        .Quarantined => 1u64,
+        .ReplayTokens => 2u64,
+    }
+    let hints: Vec<tui.kit.KeyHint> = [
+        tui.kit.KeyHint { key: "1/2/3", label: "Tab" },
+        tui.kit.KeyHint { key: "Tab", label: "Cycle" },
+        tui.kit.KeyHint { key: "j/k", label: "Select" },
+        tui.kit.KeyHint { key: "r", label: "Requeue" },
+        tui.kit.KeyHint { key: "q", label: "Quit" },
+    ]
+
+    v.col_keyed("root", width: .Fill, height: .Fill, background: th.base) { v =>
+        tui.kit.status_bar(
+            mut v,
+            "top_bar",
+            "ORVEXA ADMIN OPS CONSOLE",
+            "Tenants: ${s.tenants.len()}  |  Queued: ${total_queued(s)}  |  Failed: ${total_failed(s)}",
+        )
+        tui.kit.tabs(mut v, "nav_tabs", tab_items, active_ix)
+        v.box_keyed("body", width: .Fill, height: .Fill) { v =>
+            match s.active_tab {
+                .Tenants => draw_tenants_tab(s, mut v),
+                .Quarantined => draw_quarantined_tab(s, mut v),
+                .ReplayTokens => draw_tokens_tab(s, mut v),
+            }
+        }
+        v.text_untrusted(s.status_line, width: .Fill, foreground: th.quiet.foreground)
+        tui.kit.key_hints(mut v, "hints", hints)
+    }
+}
+
+/// Handles widget messages dispatched by `tui.Runtime`.
+pub fn update(mut s: OpsState, move msg: OpsMsg) -> tui.Action {
+    match msg {
+        .SelectTab { tab } => {
+            s.active_tab = tab
+            .Redraw
+        }
+        .RequeueSelected => {
+            if s.quarantined_table.selected < s.quarantined.len() {
+                let row = s.quarantined[s.quarantined_table.selected]
+                let cid_u = id_u64(row.case_id.id())
+                if orvexa.domain.RetryCount.next(row.retries) is .Some(next_r) {
+                    s.quarantined[s.quarantined_table.selected] = QuarantinedCaseRow {
+                        retries: next_r,
+                        requeued: true,
+                        ..row.clone()
+                    }
+                    s.status_line = "Marked Case #${cid_u} for retry (${next_r.to_u64()}/5)."
+                } else {
+                    s.status_line = "Case #${cid_u} retry budget exhausted (5/5)."
+                }
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .RefreshMetrics => {
+            s.status_line = "Metrics refreshed (PHI-free)."
+            .Redraw
+        }
+    }
+}
+
+/// Handles raw keyboard events not consumed by a focused widget.
+pub fn on_event(mut s: OpsState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0u8), ev) || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0u8), ev) {
+        return .Quit
+    }
+    if tui.matches_chord(tui.chord('1', 0u8), ev) {
+        s.active_tab = .Tenants
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('2', 0u8), ev) {
+        s.active_tab = .Quarantined
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('3', 0u8), ev) {
+        s.active_tab = .ReplayTokens
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0u8), ev) {
+        s.active_tab = match s.active_tab {
+            .Tenants => .Quarantined,
+            .Quarantined => .ReplayTokens,
+            .ReplayTokens => .Tenants,
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('r', 0u8), ev) && s.active_tab is .Quarantined {
+        return update(mut s, .RequeueSelected)
+    }
+    let moved = match s.active_tab {
+        .Tenants => s.tenant_table.handle_key(ev, s.tenants.len(), 8u64),
+        .Quarantined => s.quarantined_table.handle_key(ev, s.quarantined.len(), 8u64),
+        .ReplayTokens => s.token_table.handle_key(ev, s.tokens.len(), 8u64),
+    }
+    if moved { .Redraw } else { .None }
+}
+
 pub fn main() -> u8 {
-    0
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let config = tui.RunConfig { title: "Orvexa Admin Ops Console" }
+        let rt = tui.Runtime.new<OpsMsg>(100u16, 30u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<OpsMsg>(16u64)
+        defer std.sync.Channel.release(inbox)
+
+        let state = sample_ops_state()
+        let status = tui.run(
+            mut rt,
+            mut state,
+            config,
+            wake,
+            inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => update(mut s, move msg) },
+            { mut s, ev, _ => on_event(mut s, ev) },
+        )
+        if status == 0 { 0u8 } else { 1u8 }
+    }
 }

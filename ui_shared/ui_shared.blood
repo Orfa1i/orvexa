@@ -1,1 +1,5 @@
 namespace orvexa.ui_shared
+
+/// Shared Physician Workstation surface module (`caps: []`).
+/// See `workstation.blood` for `WorkstationState`, `WorkstationMsg`, `draw`, `on`, and `on_runner`.
+pub const WORKSTATION_SURFACE_COUNT: u64 = 3u64
