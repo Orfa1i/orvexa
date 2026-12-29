@@ -1,0 +1,222 @@
+namespace orvexa.api
+
+/// Default loopback host for the Orvexa HTTP API (matches `PROXY.md`).
+pub const DEFAULT_API_HOST: str = "127.0.0.1"
+
+/// Default loopback port for the Orvexa HTTP API (matches `PROXY.md`).
+pub const DEFAULT_API_PORT: u16 = 8080u16
+
+/// Default maximum HTTP request body size (1 MiB, matching `PROXY.md`).
+pub const API_MAX_BODY_BYTES: u64 = 1_048_576u64
+
+/// Refined pagination page size enforced by `GET /v1/cases` (`1..=100`).
+pub type ApiPageSize = u16 where self >= 1 && self <= 100
+
+/// Refined 1-based page index for `GET /v1/cases` (`1..=10_000`).
+pub type ApiPageNumber = u16 where self >= 1 && self <= 10_000
+
+/// Configuration error refused before opening any listening socket.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ApiConfigError {
+    NonLoopbackBindRefused,
+    InvalidPort,
+}
+
+/// Bind configuration for the Orvexa HTTP API server.
+@derive(Eq, Show)
+pub struct ApiBindConfig {
+    pub bind_addr: u32 = http.LOOPBACK,
+    pub bind_host: str = DEFAULT_API_HOST,
+    pub port: u16 = DEFAULT_API_PORT,
+    pub max_body: u64 = API_MAX_BODY_BYTES,
+}
+
+/// Validates that the server binds strictly to `http.LOOPBACK` (`127.0.0.1`) and a valid port.
+/// Refuses any wildcard (`0.0.0.0`) or non-loopback address at startup/config validation.
+pub fn validate_loopback_bind(cfg: ApiBindConfig) -> http.ServeOptions fails { ApiConfigError } {
+    if cfg.bind_addr != http.LOOPBACK {
+        fail .NonLoopbackBindRefused
+    }
+    if cfg.bind_host.trim() != "127.0.0.1" {
+        fail .NonLoopbackBindRefused
+    }
+    if cfg.port == 0u16 {
+        fail .InvalidPort
+    }
+    http.ServeOptions {
+        addr: http.LOOPBACK,
+        config: http.Config {
+            max_body: if cfg.max_body == 0u64 { API_MAX_BODY_BYTES } else { cfg.max_body },
+        },
+    }
+}
+
+/// Registered bearer-token binding to an authenticated `TenantId`.
+@derive(Copy, Eq, Hash, Show)
+pub struct TenantTokenRecord {
+    pub tenant_id: orvexa.domain.TenantId,
+    pub active: bool = true,
+}
+
+/// Multi-tenant authentication registry mapping bearer tokens to `TenantTokenRecord`.
+@derive(Eq)
+pub struct ApiAuthConfig {
+    pub tokens: Map<str, TenantTokenRecord>,
+}
+
+/// Creates an empty `ApiAuthConfig`.
+pub fn ApiAuthConfig.empty() -> ApiAuthConfig {
+    ApiAuthConfig { tokens: Map.new() }
+}
+
+/// Registers an active or suspended bearer token for `tenant_id`.
+pub fn ApiAuthConfig.with_token(
+    move cfg: ApiAuthConfig,
+    token: str,
+    tenant_id: orvexa.domain.TenantId,
+    active: bool = true,
+) -> ApiAuthConfig {
+    cfg.tokens.insert(token.clone(), TenantTokenRecord { tenant_id, active })
+    cfg
+}
+
+/// Runtime configuration passed into `OrvexaApiApp`.
+@derive(Eq)
+pub struct ApiRuntimeConfig {
+    pub endpoints: orvexa.knowledge.KnowledgeEndpoints = orvexa.knowledge.KnowledgeEndpoints {},
+    pub retry_cfg: orvexa.knowledge.KnowledgeRetryConfig = orvexa.knowledge.KnowledgeRetryConfig {},
+    pub auth: ApiAuthConfig = ApiAuthConfig.empty(),
+}
+
+/// Structured PHI-free JSON error envelope returned by all error paths.
+@derive(Eq, Show, std.Json)
+pub struct ErrorEnvelope {
+    pub code: str,
+    pub request_id: str,
+    pub message: str,
+}
+
+/// PHI-free readiness probe response for `GET /healthz`.
+@derive(Eq, Show, std.Json)
+pub struct HealthResponse {
+    pub status: str,
+    pub service_name: str,
+    pub loopback_only: bool,
+}
+
+/// JSON DTO for physiological vital signs at the HTTP intake boundary.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VitalsDto {
+    pub heart_rate: u16,
+    pub systolic_bp: u16,
+    pub diastolic_bp: u16,
+    pub spo2: u8,
+    pub resp_rate: u8,
+    pub temp_tenths_c: u16,
+}
+
+/// JSON DTO for medication items at the HTTP intake boundary.
+@derive(Eq, Show, std.Json)
+pub struct MedicationDoseDto {
+    pub snomed_code: str,
+    pub dosage_mg: u32,
+}
+
+/// JSON intake request body for `POST /v1/cases`.
+/// Intentionally does NOT derive `Show` because it carries PHI (`chief_complaint`, `clinical_notes`).
+@derive(Eq, std.Json)
+pub struct CaseIntakeRequest {
+    pub tenant_id: Option<u64> = .None,
+    pub case_id: Option<u64> = .None,
+    pub patient_id: u64,
+    pub age_months: u16,
+    pub vitals: VitalsDto,
+    pub chief_complaint: str,
+    pub clinical_notes: str,
+    pub suspected_icd10: Option<str> = .None,
+    pub current_meds: Vec<MedicationDoseDto> = [],
+}
+
+/// JSON clinician review body for `POST /v1/cases/{id}/review`.
+/// Intentionally does NOT derive `Show` because `edited_summary` may contain clinical text/PHI.
+@derive(Eq, std.Json)
+pub struct CaseReviewRequest {
+    pub action: str,
+    pub clinician_id: u64,
+    pub signature_id: u64,
+    pub edited_summary: Option<str> = .None,
+}
+
+/// PHI-free case summary item returned by `GET /v1/cases`.
+@derive(Eq, Show, std.Json)
+pub struct CaseSummaryDto {
+    pub case_id: u64,
+    pub tenant_id: u64,
+    pub state: orvexa.domain.AssessmentState,
+    pub assigned_agent: Option<orvexa.domain.AgentLabel> = .None,
+    pub assigned_agent_display: Option<str> = .None,
+    pub retry_count: u8,
+    pub review_notice: str,
+}
+
+/// PHI-free paginated list response returned by `GET /v1/cases`.
+@derive(Eq, Show, std.Json)
+pub struct CaseListResponse {
+    pub tenant_id: u64,
+    pub page: u16,
+    pub page_size: u16,
+    pub count: u64,
+    pub has_more: bool,
+    pub items: Vec<CaseSummaryDto>,
+}
+
+/// JSON DTO for source-backed citations attached to an assessment.
+@derive(Eq, Show, std.Json)
+pub struct CitationDto {
+    pub source: orvexa.domain.KnowledgeSource,
+    pub external_id: str,
+    pub icd10: Option<str> = .None,
+    pub snomed: Option<str> = .None,
+}
+
+/// JSON DTO for immutable clinician sign-off records.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SignatureDto {
+    pub signature_id: u64,
+    pub clinician_id: u64,
+    pub signed_at_ns: u64,
+    pub decision: orvexa.domain.ReviewDecision,
+}
+
+/// JSON DTO for a synthesized clinical decision-support assessment.
+/// Intentionally does NOT derive `Show` because `summary` may carry clinical/PHI text.
+@derive(Eq, std.Json)
+pub struct AssessmentDto {
+    pub specialty: orvexa.domain.Specialty,
+    pub agent_label: orvexa.domain.AgentLabel,
+    pub agent_display: str,
+    pub confidence: orvexa.domain.ConfidenceBand,
+    pub source_mask: u8,
+    pub citations: Vec<CitationDto>,
+    pub summary: str,
+    pub for_clinician_review: bool,
+    pub review_notice: str,
+}
+
+/// JSON response for `POST /v1/cases`, `GET /v1/cases/{id}`, `POST /v1/cases/{id}/process`,
+/// `POST /v1/cases/{id}/review`, and `POST /v1/cases/{id}/release`.
+/// Intentionally does NOT derive `Show` because `assessment` may contain clinical text.
+@derive(Eq, std.Json)
+pub struct CaseDetailResponse {
+    pub case_id: u64,
+    pub tenant_id: u64,
+    pub patient_id: u64,
+    pub state: orvexa.domain.AssessmentState,
+    pub assigned_agent: Option<orvexa.domain.AgentLabel> = .None,
+    pub assigned_agent_display: Option<str> = .None,
+    pub retry_count: u8,
+    pub review_notice: str,
+    pub idempotent_replay: bool = false,
+    pub assessment: Option<AssessmentDto> = .None,
+    pub signature: Option<SignatureDto> = .None,
+}

@@ -1,5 +1,131 @@
 namespace orvexa.api
 
+/// Parses `ApiBindConfig` from `orvexa.effects.Env`, defaulting strictly to `127.0.0.1:8080`.
+/// Any non-loopback `ORVEXA_HOST` or non-loopback IPv4 address is refused by `validate_loopback_bind`.
+pub fn bind_config_from_env() -> ApiBindConfig needs { orvexa.effects.Env } fails { ApiConfigError } {
+    let host: str = orvexa.effects.Env.get_or_default("ORVEXA_HOST", DEFAULT_API_HOST)
+    let port_str: str = orvexa.effects.Env.get_or_default("ORVEXA_PORT", "8080")
+    let port_u64: u64 = try {
+        std.num.parse_u64(port_str.trim())?
+    } catch {
+        _err => fail .InvalidPort,
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        fail .InvalidPort
+    }
+    let bind_addr: u32 = if host.trim() == "127.0.0.1" {
+        http.LOOPBACK
+    } else {
+        http.ANY_ADDR
+    }
+    ApiBindConfig {
+        bind_addr,
+        bind_host: host,
+        port: port_u64.to_u16(),
+    }
+}
+
+/// Builds `ApiAuthConfig` from `ORVEXA_API_TOKEN` + `ORVEXA_TENANT_ID` (if provided).
+/// Never falls back to hardcoded active credentials in production.
+pub fn auth_config_from_env() -> ApiAuthConfig needs { orvexa.effects.Env } {
+    let cfg = ApiAuthConfig.empty()
+    let tok_opt = orvexa.effects.Env.get_redacted("ORVEXA_API_TOKEN")
+    let tid_str = orvexa.effects.Env.get_or_default("ORVEXA_TENANT_ID", "1")
+    if tok_opt is .Some(tok_redacted) {
+        let tok: view str = std.Redacted.expose(tok_redacted)
+        if !tok.is_empty() {
+            let tid_u64: u64 = (try std.num.parse_u64(tid_str.trim())).ok() ?? 0u64
+            if orvexa.domain.NonZeroId.check(tid_u64) is .Some(nz) {
+                cfg = cfg.with_token(tok.to_owned(), orvexa.domain.TenantId.new(nz), true)
+            }
+        }
+    }
+    cfg
+}
+
+priv fn run_api_server() -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    orvexa.effects.Env,
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.Rand,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+    orvexa.effects.HttpCall,
+    std.Log,
+} {
+    let bind_cfg = match (try bind_config_from_env()) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("orvexa-api: invalid bind configuration: $err")
+            return 1u8
+        },
+    }
+    let serve_opts = match (try validate_loopback_bind(bind_cfg)) {
+        .Ok(opts) => opts,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("orvexa-api: refused non-loopback or invalid bind: $err")
+            return 1u8
+        },
+    }
+
+    let endpoints = orvexa.knowledge.KnowledgeEndpoints.from_env()
+    let auth = auth_config_from_env()
+    let state = ApiState.new(ApiRuntimeConfig {
+        endpoints,
+        auth,
+    })
+
+    std.sys.Stdio.eprintln("orvexa-api: listening strictly on http://127.0.0.1:${bind_cfg.port} (use Caddy/nginx TLS proxy in front)")
+
+    let exit_code: u8 = provide { OrvexaApiApp(move state) } {
+        try {
+            http.serve_with(bind_cfg.port, serve_opts, |_ms: u64| -> http.TickAction { .Continue })?
+            0u8
+        } catch {
+            http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                std.sys.Stdio.eprintln("orvexa-api: route conflict during startup")
+                1u8
+            },
+            _io_err => {
+                std.sys.Stdio.eprintln("orvexa-api: server exited with I/O error")
+                1u8
+            },
+        }
+    }
+    exit_code
+}
+
+/// Entrypoint for the loopback-only Orvexa HTTP JSON API (`127.0.0.1:8080`).
 pub fn main() -> u8 {
-    0
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+        orvexa.effects.Env.Live,
+        orvexa.effects.Clock.Live,
+        orvexa.effects.Rand.Live,
+        orvexa.effects.Log.Live,
+        StdLogStderr,
+        AuditSinkStdLog,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+    } {
+        run_api_server()
+    }
 }

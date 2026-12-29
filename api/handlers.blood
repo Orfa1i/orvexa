@@ -1,0 +1,996 @@
+namespace orvexa.api
+
+/// PHI-free `std.Log` layer emitting structured lines to `std.sys.Stdio.eprintln` for `main()`.
+pub layer StdLogStderr: std.Log needs { std.sys.Stdio } {
+    fn enabled(_level: std.log.Level, _target: str) -> bool {
+        true
+    }
+
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let out: str = "[${std.log.Level.as_str(level)}] $target: $msg"
+        for f in fields {
+            match f {
+                .Str(k, v) => out.push(" $k=$v"),
+                .Uint(k, v) => out.push(" $k=$v"),
+                .Int(k, v) => out.push(" $k=$v"),
+                .Float(k, v) => out.push(" $k=$v"),
+                .Bool(k, v) => out.push(" $k=$v"),
+            }
+        }
+        std.sys.Stdio.eprintln(out)
+    }
+
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+/// PHI-free `AuditSink` writing only opaque IDs and timestamps to `std.Log`.
+pub layer AuditSinkStdLog: orvexa.effects.AuditSink needs { std.Log } {
+    fn append(event: orvexa.domain.AuditEvent) fails { orvexa.effects.EffectError } {
+        let tid_u64: u64 = event.tenant_id.id()
+        let cid_u64: u64 = event.case_id.id()
+        let ts_u64: u64 = event.timestamp_ns
+        let fields: [std.log.Field; 3] = [
+            std.log.Field.Uint("tenant_id", tid_u64),
+            std.log.Field.Uint("case_id", cid_u64),
+            std.log.Field.Uint("timestamp_ns", ts_u64),
+        ]
+        std.Log.log(.Info, "orvexa.audit", "audit_event_appended", fields)
+    }
+}
+
+/// Shared state held by `OrvexaApiApp`.
+pub struct ApiState {
+    pub book: orvexa.pipeline.LeaseBook,
+    pub cfg: ApiRuntimeConfig,
+    pub req_seq: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+/// Creates a fresh `ApiState` owning a new `LeaseBook`.
+pub fn ApiState.new(move cfg: ApiRuntimeConfig) -> ApiState {
+    ApiState {
+        book: orvexa.pipeline.LeaseBook.new(),
+        cfg,
+        req_seq: std.sync.Shared.new(std.sync.Atomic.new(1u64)),
+    }
+}
+
+/// Creates a shared reference handle to `s`.
+pub fn ApiState.share(s: ApiState) -> ApiState {
+    ApiState {
+        book: s.book.share(),
+        cfg: s.cfg.clone(),
+        req_seq: s.req_seq.share(),
+    }
+}
+
+/// Releases `s`'s `LeaseBook` and request-counter references.
+pub fn ApiState.close(move s: ApiState) {
+    let ApiState { book, cfg: _, req_seq } = move s
+    orvexa.pipeline.LeaseBook.close(move book)
+    std.sync.Shared.release(move req_seq)
+}
+
+priv fn next_request_id(s: ApiState) -> str {
+    let seq: u64 = s.req_seq.with { a => a.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    "req-$seq"
+}
+
+/// Structured PHI-free HTTP failure carrying HTTP status, machine error code, and static message.
+@derive(Eq, Show)
+priv struct ApiHttpError {
+    priv status: u16,
+    priv code: str,
+    priv message: str,
+}
+
+priv fn api_err(status: u16, code: str, message: str) -> ApiHttpError {
+    ApiHttpError { status, code: code.clone(), message: message.clone() }
+}
+
+priv fn canonical_review_notice() -> str {
+    orvexa.pipeline.ReviewNotice.text(.ForClinicianReviewDecisionSupportOnly).to_owned()
+}
+
+priv fn log_api_outcome(
+    level: std.log.Level,
+    req_id: str,
+    method: http.Method,
+    status: u16,
+    code: str,
+    tenant_opt: Option<orvexa.domain.TenantId>,
+    case_opt: Option<orvexa.domain.CaseId>,
+) needs { std.Log } {
+    let tid_u64: u64 = match tenant_opt {
+        .Some(t) => t.id(),
+        .None => 0u64,
+    }
+    let cid_u64: u64 = match case_opt {
+        .Some(c) => c.id(),
+        .None => 0u64,
+    }
+    let fields: [std.log.Field; 6] = [
+        std.log.Field.Str("request_id", req_id),
+        std.log.Field.Str("method", http.method_name(method)),
+        std.log.Field.Uint("status", status.to_u64()),
+        std.log.Field.Str("code", code),
+        std.log.Field.Uint("tenant_id", tid_u64),
+        std.log.Field.Uint("case_id", cid_u64),
+    ]
+    std.Log.log(level, "orvexa.api", "http_request_completed", fields)
+}
+
+priv fn json_error_response(
+    req_id: str,
+    method: http.Method,
+    err: ApiHttpError,
+    tenant_opt: Option<orvexa.domain.TenantId>,
+    case_opt: Option<orvexa.domain.CaseId>,
+) -> http.Response needs { std.Log } {
+    let lvl: std.log.Level = if err.status >= 500u16 { .Error } else { .Warn }
+    log_api_outcome(lvl, req_id, method, err.status, err.code, tenant_opt, case_opt)
+    let env = ErrorEnvelope {
+        code: err.code.clone(),
+        request_id: req_id.clone(),
+        message: err.message.clone(),
+    }
+    http.Response.json(err.status, env).with_header("X-Request-Id", req_id)
+}
+
+priv fn json_ok_response<T: std.Json>(
+    status: u16,
+    req_id: str,
+    method: http.Method,
+    body: T,
+    tenant_opt: Option<orvexa.domain.TenantId>,
+    case_opt: Option<orvexa.domain.CaseId>,
+) -> http.Response needs { std.Log } {
+    log_api_outcome(.Info, req_id, method, status, "ok", tenant_opt, case_opt)
+    http.Response.json(status, body).with_header("X-Request-Id", req_id)
+}
+
+priv fn authenticate_tenant(
+    req: http.Request,
+    auth: ApiAuthConfig,
+    now_ns: orvexa.domain.EpochNs,
+) -> orvexa.store.TenantScope fails { ApiHttpError } {
+    let .Some(tok) = req.bearer() else {
+        fail api_err(401u16, "unauthorized", "missing or invalid bearer token")
+    }
+    let .Some(rec) = auth.tokens.get_view(tok) else {
+        fail api_err(401u16, "unauthorized", "invalid authorization token")
+    }
+    if !rec.active {
+        fail api_err(403u16, "forbidden", "tenant token is suspended")
+    }
+    if req.header("x-tenant-id") is .Some(raw_tid) {
+        let trimmed = raw_tid.trim()
+        let parsed_u64: u64 = try {
+            std.num.parse_u64(trimmed)?
+        } catch {
+            _err => fail api_err(403u16, "forbidden", "invalid tenant header"),
+        }
+        let .Some(nz) = orvexa.domain.NonZeroId.check(parsed_u64) else {
+            fail api_err(403u16, "forbidden", "invalid tenant header")
+        }
+        if orvexa.domain.TenantId.new(nz) != rec.tenant_id {
+            fail api_err(403u16, "forbidden", "tenant header does not match authenticated token")
+        }
+    }
+    orvexa.store.TenantScope.from_auth(rec.tenant_id, now_ns)
+}
+
+priv fn parse_case_id_param(req: http.Request) -> orvexa.domain.CaseId fails { ApiHttpError } {
+    let .Some(raw_id) = req.param(0u64) else {
+        fail api_err(400u16, "invalid_case_id", "missing case id path parameter")
+    }
+    let parsed_u64: u64 = try {
+        std.num.parse_u64(raw_id)?
+    } catch {
+        _err => fail api_err(400u16, "invalid_case_id", "case id must be a positive integer"),
+    }
+    let .Some(nz) = orvexa.domain.NonZeroId.check(parsed_u64) else {
+        fail api_err(400u16, "invalid_case_id", "case id must be greater than zero")
+    }
+    orvexa.domain.CaseId.new(nz)
+}
+
+priv fn parse_pagination(req: http.Request) -> (ApiPageNumber, ApiPageSize) fails { ApiHttpError } {
+    let page_num: ApiPageNumber = ApiPageNumber(1)
+    let page_size: ApiPageSize = ApiPageSize(20)
+    let raw_query: str = try {
+        std.bytes.to_str(req.query())?
+    } catch {
+        _err => fail api_err(400u16, "invalid_query", "query string must be valid UTF-8"),
+    }
+    if raw_query.is_empty() {
+        return (page_num, page_size)
+    }
+    let parts = raw_query.split("&")
+    for part in parts {
+        if part.is_empty() {
+            continue
+        }
+        let eq_res: Result<u64, std.NotFound> = try part.find("=")
+        let (k, v): (str, str) = match eq_res {
+            .Ok(idx) => {
+                let k_slice: view str = part[0u64..idx]
+                let v_slice: view str = part[(idx + 1u64)..part.len()]
+                (k_slice.to_owned(), v_slice.to_owned())
+            },
+            .Err(_) => (part.clone(), ""),
+        }
+        if k == "page_size" || k == "limit" {
+            let val_u64: u64 = try {
+                std.num.parse_u64(v)?
+            } catch {
+                _err => fail api_err(400u16, "invalid_page_size", "page_size must be an integer between 1 and 100"),
+            }
+            if val_u64 > 100u64 {
+                fail api_err(400u16, "invalid_page_size", "page_size must be between 1 and 100")
+            }
+            let .Some(ps) = ApiPageSize.check(val_u64.to_u16()) else {
+                fail api_err(400u16, "invalid_page_size", "page_size must be between 1 and 100")
+            }
+            page_size = ps
+        } else if k == "page" {
+            let val_u64: u64 = try {
+                std.num.parse_u64(v)?
+            } catch {
+                _err => fail api_err(400u16, "invalid_page", "page must be an integer >= 1"),
+            }
+            if val_u64 > 10_000u64 {
+                fail api_err(400u16, "invalid_page", "page exceeds supported maximum")
+            }
+            let .Some(pn) = ApiPageNumber.check(val_u64.to_u16()) else {
+                fail api_err(400u16, "invalid_page", "page must be >= 1")
+            }
+            page_num = pn
+        }
+    }
+    (page_num, page_size)
+}
+
+priv fn decode_json_body<T: std.Json>(req: http.Request) -> T fails { ApiHttpError } {
+    let raw: [u8] = req.body_bytes()
+    if raw.len() == 0u64 {
+        fail api_err(400u16, "empty_body", "request body must be non-empty JSON")
+    }
+    let body_str: str = try {
+        std.bytes.to_str(raw)?
+    } catch {
+        _err => fail api_err(400u16, "invalid_utf8", "request body must be valid UTF-8"),
+    }
+    try {
+        std.json.decode<T>(body_str)?
+    } catch {
+        _err => fail api_err(422u16, "invalid_json", "request body failed JSON schema decoding"),
+    }
+}
+
+priv fn require_idempotency_key(req: http.Request) -> str fails { ApiHttpError } {
+    let key_opt: Option<str> = match req.header("idempotency-key") {
+        .Some(k) => .Some(k),
+        .None => req.header("x-idempotency-key"),
+    }
+    let .Some(raw) = key_opt else {
+        fail api_err(400u16, "missing_idempotency_key", "Idempotency-Key header is required")
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 128u64 {
+        fail api_err(400u16, "invalid_idempotency_key", "Idempotency-Key must be 1..=128 non-whitespace bytes")
+    }
+    trimmed
+}
+
+priv fn validate_intake_case(
+    scope: orvexa.store.TenantScope,
+    move body: CaseIntakeRequest,
+    fallback_case_id: orvexa.domain.CaseId,
+) -> (orvexa.domain.PatientCase, bool) fails { ApiHttpError } {
+    if body.tenant_id is .Some(body_tid) {
+        if body_tid != scope.tenant_id().id() {
+            fail api_err(403u16, "forbidden", "request tenant_id does not match authenticated tenant")
+        }
+    }
+    let (cid, explicit_case_id): (orvexa.domain.CaseId, bool) = match body.case_id {
+        .Some(raw_cid) => {
+            let .Some(nz) = orvexa.domain.NonZeroId.check(raw_cid) else {
+                fail api_err(422u16, "invalid_clinical_input", "case_id must be a non-zero integer")
+            }
+            (orvexa.domain.CaseId.new(nz), true)
+        },
+        .None => (fallback_case_id, false),
+    }
+    let .Some(pid_nz) = orvexa.domain.NonZeroId.check(body.patient_id) else {
+        fail api_err(422u16, "invalid_clinical_input", "patient_id must be a non-zero integer")
+    }
+    let .Some(age_m) = orvexa.domain.AgeMonths.check(body.age_months) else {
+        fail api_err(422u16, "invalid_clinical_input", "age_months is outside clinical bounds (0..=1500)")
+    }
+    let .Some(hr) = orvexa.domain.HeartRateBpm.check(body.vitals.heart_rate) else {
+        fail api_err(422u16, "invalid_clinical_input", "heart_rate is outside clinical bounds (20..=300)")
+    }
+    let .Some(sys) = orvexa.domain.SystolicMmHg.check(body.vitals.systolic_bp) else {
+        fail api_err(422u16, "invalid_clinical_input", "systolic_bp is outside clinical bounds (40..=320)")
+    }
+    let .Some(dia) = orvexa.domain.DiastolicMmHg.check(body.vitals.diastolic_bp) else {
+        fail api_err(422u16, "invalid_clinical_input", "diastolic_bp is outside clinical bounds (20..=220)")
+    }
+    let .Some(spo2) = orvexa.domain.SpO2Pct.check(body.vitals.spo2) else {
+        fail api_err(422u16, "invalid_clinical_input", "spo2 is outside clinical bounds (40..=100)")
+    }
+    let .Some(resp) = orvexa.domain.RespRateBpm.check(body.vitals.resp_rate) else {
+        fail api_err(422u16, "invalid_clinical_input", "resp_rate is outside clinical bounds (4..=80)")
+    }
+    let .Some(temp) = orvexa.domain.TempTenthsC.check(body.vitals.temp_tenths_c) else {
+        fail api_err(422u16, "invalid_clinical_input", "temp_tenths_c is outside clinical bounds (250..=450)")
+    }
+    let vitals = orvexa.domain.Vitals {
+        heart_rate: hr,
+        systolic_bp: sys,
+        diastolic_bp: dia,
+        spo2,
+        resp_rate: resp,
+        temp_tenths_c: temp,
+    }
+    if !orvexa.domain.Vitals.is_hemodynamically_consistent(vitals) {
+        fail api_err(422u16, "invalid_vitals", "systolic_bp must exceed diastolic_bp")
+    }
+    let .Some(cc) = orvexa.domain.PhiText.from_redacted(std.Redacted.new(move body.chief_complaint)) else {
+        fail api_err(422u16, "invalid_clinical_input", "chief_complaint must be 1..=16384 bytes")
+    }
+    let .Some(notes) = orvexa.domain.PhiText.from_redacted(std.Redacted.new(move body.clinical_notes)) else {
+        fail api_err(422u16, "invalid_clinical_input", "clinical_notes must be 1..=16384 bytes")
+    }
+    let icd_opt: Option<orvexa.domain.Icd10Code> = match move body.suspected_icd10 {
+        .Some(raw_icd) => match orvexa.domain.Icd10Code.check(raw_icd) {
+            .Some(c) => .Some(c),
+            .None => fail api_err(422u16, "invalid_clinical_input", "suspected_icd10 has invalid ICD-10 format"),
+        },
+        .None => .None,
+    }
+    let meds: Vec<orvexa.domain.MedicationDose> = []
+    for m in move body.current_meds {
+        let .Some(sno) = orvexa.domain.SnomedCode.check(m.snomed_code) else {
+            fail api_err(422u16, "invalid_clinical_input", "medication snomed_code has invalid SNOMED CT format")
+        }
+        let .Some(dmg) = orvexa.domain.DosageMg.check(m.dosage_mg) else {
+            fail api_err(422u16, "invalid_clinical_input", "medication dosage_mg is outside clinical bounds (1..=100000)")
+        }
+        meds.push(orvexa.domain.MedicationDose { rx_code: sno, dosage_mg: dmg })
+    }
+    let pcase = orvexa.domain.PatientCase {
+        case_id: cid,
+        tenant_id: scope.tenant_id(),
+        patient_id: orvexa.domain.PatientOpaqueId.new(pid_nz),
+        age_months: age_m,
+        vitals,
+        chief_complaint: cc,
+        clinical_notes: notes,
+        suspected_icd10: icd_opt,
+        current_meds: meds,
+    }
+    (pcase, explicit_case_id)
+}
+
+priv fn case_payload_fingerprint(
+    pcase: orvexa.domain.PatientCase,
+    include_case_id: bool,
+) -> orvexa.domain.HashDigest fails { ApiHttpError } {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str("orvexa.intake.v1|")
+    buf.push_u64_be(pcase.tenant_id.id())
+    if include_case_id {
+        buf.push_byte(1u8)
+        buf.push_u64_be(pcase.case_id.id())
+    } else {
+        buf.push_byte(0u8)
+    }
+    buf.push_u64_be(pcase.patient_id.id())
+    buf.push_u64_be(pcase.age_months.to_u64())
+    buf.push_u64_be(pcase.vitals.heart_rate.to_u64())
+    buf.push_u64_be(pcase.vitals.systolic_bp.to_u64())
+    buf.push_u64_be(pcase.vitals.diastolic_bp.to_u64())
+    buf.push_u64_be(pcase.vitals.spo2.to_u64())
+    buf.push_u64_be(pcase.vitals.resp_rate.to_u64())
+    buf.push_u64_be(pcase.vitals.temp_tenths_c.to_u64())
+    let cc_view = orvexa.domain.PhiText.expose_view(pcase.chief_complaint)
+    buf.push_u64_be(cc_view.len())
+    buf.push_str(cc_view.to_owned())
+    let notes_view = orvexa.domain.PhiText.expose_view(pcase.clinical_notes)
+    buf.push_u64_be(notes_view.len())
+    buf.push_str(notes_view.to_owned())
+    match pcase.suspected_icd10 {
+        .Some(c) => {
+            buf.push_byte(1u8)
+            buf.push_str(c.as_str().to_owned())
+        },
+        .None => buf.push_byte(0u8),
+    }
+    buf.push_u64_be(pcase.current_meds.len())
+    for m in pcase.current_meds {
+        buf.push_str(m.rx_code.as_str().to_owned())
+        buf.push_u64_be(m.dosage_mg.to_u64())
+    }
+    try {
+        orvexa.audit.hash_payload_bytes(buf.view_of())?
+    } catch {
+        _err => fail api_err(500u16, "internal_error", "failed to compute intake payload digest"),
+    }
+}
+
+priv fn agent_display_opt(a: Option<orvexa.domain.AgentLabel>) -> Option<str> {
+    match a {
+        .Some(lbl) => .Some(orvexa.domain.AgentLabel.display(lbl).to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn assessment_to_dto(out: orvexa.domain.AssessmentOutput) -> AssessmentDto {
+    let cits: Vec<CitationDto> = []
+    for c in out.citations {
+        let icd: Option<str> = match c.icd10 {
+            .Some(code) => .Some(code.as_str().to_owned()),
+            .None => .None,
+        }
+        let sno: Option<str> = match c.snomed {
+            .Some(code) => .Some(code.as_str().to_owned()),
+            .None => .None,
+        }
+        cits.push(CitationDto {
+            source: c.source,
+            external_id: c.external_id.as_str().to_owned(),
+            icd10: icd,
+            snomed: sno,
+        })
+    }
+    let notice = canonical_review_notice()
+    AssessmentDto {
+        specialty: out.specialty,
+        agent_label: out.agent_label,
+        agent_display: orvexa.domain.AgentLabel.display(out.agent_label).to_owned(),
+        confidence: out.confidence,
+        source_mask: out.source_mask,
+        citations: cits,
+        summary: orvexa.domain.PhiText.expose_view(out.summary).to_owned(),
+        for_clinician_review: out.for_clinician_review,
+        review_notice: notice,
+    }
+}
+
+priv fn signature_to_dto(sig: orvexa.domain.SignatureRecord) -> SignatureDto {
+    SignatureDto {
+        signature_id: sig.signature_id.id(),
+        clinician_id: sig.clinician_id.id(),
+        signed_at_ns: sig.signed_at_ns,
+        decision: sig.decision,
+    }
+}
+
+priv fn lifecycle_to_detail_dto(
+    lc: orvexa.domain.CaseLifecycle,
+    patient_id: orvexa.domain.PatientOpaqueId,
+    idempotent_replay: bool = false,
+) -> CaseDetailResponse {
+    let assess_dto: Option<AssessmentDto> = match lc.assessment {
+        .Some(out) => .Some(assessment_to_dto(out)),
+        .None => .None,
+    }
+    let sig_dto: Option<SignatureDto> = match lc.signature {
+        .Some(sig) => .Some(signature_to_dto(sig)),
+        .None => .None,
+    }
+    CaseDetailResponse {
+        case_id: lc.case_id.id(),
+        tenant_id: lc.tenant_id.id(),
+        patient_id: patient_id.id(),
+        state: lc.state,
+        assigned_agent: lc.assigned_agent,
+        assigned_agent_display: agent_display_opt(lc.assigned_agent),
+        retry_count: lc.retry_count,
+        review_notice: canonical_review_notice(),
+        idempotent_replay,
+        assessment: assess_dto,
+        signature: sig_dto,
+    }
+}
+
+priv fn map_store_error(err: orvexa.store.StoreError) -> ApiHttpError {
+    match err {
+        .TenantMismatch => api_err(403u16, "forbidden", "tenant authorization mismatch"),
+        .NotFound => api_err(404u16, "case_not_found", "case not found"),
+        .Conflict => api_err(409u16, "conflict", "resource conflict"),
+        .DomainViolation { err: derr } => map_domain_error(derr),
+        _ => api_err(500u16, "store_error", "storage backend failure"),
+    }
+}
+
+priv fn map_domain_error(err: orvexa.domain.DomainError) -> ApiHttpError {
+    match err {
+        .InvalidVitals => api_err(422u16, "invalid_vitals", "systolic_bp must exceed diastolic_bp"),
+        .MissingSignature => api_err(409u16, "clinician_signature_required", "release requires a clinician-signed assessment"),
+        .ImmutableAfterSign => api_err(409u16, "immutable_after_sign", "signed or released assessment is immutable"),
+        .AlreadyAssigned => api_err(409u16, "case_already_leased", "case is already assigned to a specialist agent"),
+        .RetryBudgetExhausted => api_err(409u16, "retry_budget_exhausted", "case retry budget is exhausted"),
+        .MissingCitations => api_err(409u16, "missing_citations", "assessment requires verified source citations"),
+        .MissingAgent => api_err(409u16, "missing_agent", "case requires an assigned specialist agent"),
+        .IllegalTransition { .. } => api_err(409u16, "illegal_transition", "lifecycle state transition is not permitted"),
+    }
+}
+
+priv fn map_pipeline_error(err: orvexa.pipeline.PipelineError) -> ApiHttpError {
+    match err {
+        .DomainViolation { err: derr } => map_domain_error(derr),
+        .StoreFailure { err: serr } => map_store_error(serr),
+        .CaseAlreadyLeased => api_err(409u16, "case_already_leased", "case is currently leased by another specialist agent"),
+        .CaseNotFound => api_err(404u16, "case_not_found", "case not found"),
+        .InvalidReviewState => api_err(409u16, "invalid_review_state", "case must be in InReview state for clinician review"),
+        .MissingAssessment => api_err(409u16, "missing_assessment", "assessment must be synthesized before review or release"),
+        .MissingReviewNotice => api_err(409u16, "missing_review_notice", "clinical decision-support review notice is required"),
+        .KnowledgeFailure { err: kerr } => match kerr {
+            .InsufficientEvidence => api_err(503u16, "insufficient_evidence", "external knowledge sources returned insufficient evidence"),
+            .ModelUnavailable => api_err(503u16, "model_unavailable", "clinical synthesis model endpoint unavailable"),
+            .InvalidModelOutput => api_err(502u16, "invalid_model_output", "model synthesis output failed validation"),
+            _ => api_err(503u16, "knowledge_unavailable", "external clinical knowledge retrieval failed"),
+        },
+        .AuditFailure { .. } => api_err(500u16, "audit_failure", "audit chain persistence failed"),
+        .EffectFailure { .. } | .TaskFailed => api_err(500u16, "internal_error", "pipeline execution failed"),
+    }
+}
+
+priv fn load_stored_case_or_404(
+    scope: orvexa.store.TenantScope,
+    case_id: orvexa.domain.CaseId,
+) -> (orvexa.store.StoredCase, orvexa.domain.PatientCase) needs { orvexa.store.Store } fails { ApiHttpError } {
+    let sc_opt: Option<orvexa.store.StoredCase> = try {
+        orvexa.store.load_case_once(scope, case_id)?
+    } catch {
+        err => fail map_store_error(err),
+    }
+    let .Some(sc) = move sc_opt else {
+        fail api_err(404u16, "case_not_found", "case not found")
+    }
+    let .Some(pcase) = sc.patient_case.clone() else {
+        fail api_err(404u16, "case_not_found", "case record incomplete")
+    }
+    (sc, pcase)
+}
+
+priv fn load_by_idem_key(
+    scope: orvexa.store.TenantScope,
+    idem_key: str,
+) -> Option<orvexa.store.StoredCase> needs { orvexa.store.Store } fails { ApiHttpError } {
+    try {
+        let tx = orvexa.store.begin_tx(scope, .ReadOnly)?
+        let res = try {
+            tx.load_by_idempotency_key(scope, idem_key)?
+        } catch {
+            err => {
+                orvexa.store.DbTx.rollback_quiet(move tx)
+                fail err
+            },
+        }
+        orvexa.store.DbTx.commit(move tx)?
+        res
+    } catch {
+        err => fail map_store_error(err),
+    }
+}
+
+priv fn handle_intake_case(
+    req: http.Request,
+    scope: orvexa.store.TenantScope,
+) -> (u16, CaseDetailResponse) needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.Rand,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+} fails { ApiHttpError } {
+    let idem_key = require_idempotency_key(req)?
+    let intake_req = decode_json_body<CaseIntakeRequest>(req)?
+    let fallback_nz: orvexa.domain.NonZeroId = try {
+        orvexa.effects.Rand.next_non_zero_id()?
+    } catch {
+        _err => fail api_err(500u16, "internal_error", "failed to generate case identifier"),
+    }
+    let fallback_cid = orvexa.domain.CaseId.new(fallback_nz)
+    let (pcase, explicit_cid) = validate_intake_case(scope, move intake_req, fallback_cid)?
+    let incoming_fp = case_payload_fingerprint(pcase, explicit_cid)?
+
+    if load_by_idem_key(scope, idem_key)? is .Some(existing) {
+        let .Some(existing_case) = existing.patient_case else {
+            fail api_err(409u16, "idempotency_conflict", "idempotency key already bound to another case")
+        }
+        let existing_fp = case_payload_fingerprint(existing_case, explicit_cid)?
+        if existing_fp != incoming_fp {
+            fail api_err(409u16, "idempotency_conflict", "idempotency key already used with a different payload")
+        }
+        return (200u16, lifecycle_to_detail_dto(existing.lifecycle, existing_case.patient_id, true))
+    }
+
+    if explicit_cid {
+        let existing_opt: Option<orvexa.store.StoredCase> = try {
+            orvexa.store.load_case_once(scope, pcase.case_id)?
+        } catch {
+            err => fail map_store_error(err),
+        }
+        if existing_opt.is_some() {
+            fail api_err(409u16, "case_already_exists", "case_id already exists for tenant")
+        }
+    }
+
+    let lc = try {
+        orvexa.pipeline.intake_case(scope, pcase, .Some(idem_key))?
+    } catch {
+        err => fail map_pipeline_error(err),
+    }
+    (201u16, lifecycle_to_detail_dto(lc, pcase.patient_id, false))
+}
+
+priv fn handle_list_cases(
+    req: http.Request,
+    scope: orvexa.store.TenantScope,
+) -> CaseListResponse needs { orvexa.store.Store } fails { ApiHttpError } {
+    let (page_num, page_size) = parse_pagination(req)?
+    let p_u64: u64 = page_num.to_u64()
+    let sz_u64: u64 = page_size.to_u64()
+    let offset: u64 = (p_u64 - 1u64) * sz_u64
+    let fetch_u64: u64 = offset + sz_u64 + 1u64
+    let domain_limit_u16: u16 = if fetch_u64 > 200u64 { 200u16 } else { fetch_u64.to_u16() }
+    let domain_limit = orvexa.domain.PageSize.check(domain_limit_u16) ?? orvexa.domain.PageSize(200)
+
+    let all_lcs: Vec<orvexa.domain.CaseLifecycle> = try {
+        orvexa.store.list_cases_once(scope, domain_limit)?
+    } catch {
+        err => fail map_store_error(err),
+    }
+    all_lcs.sort_by { a, b =>
+        let aid: u64 = a.case_id.id()
+        let bid: u64 = b.case_id.id()
+        if aid < bid { .Less } else if aid > bid { .Greater } else { .Equal }
+    }
+
+    let total: u64 = all_lcs.len()
+    let items: Vec<CaseSummaryDto> = []
+    let notice = canonical_review_notice()
+    let end_idx: u64 = if offset + sz_u64 < total { offset + sz_u64 } else { total }
+    if offset < end_idx {
+        for idx in offset..end_idx {
+            let lc = all_lcs[idx]
+            items.push(CaseSummaryDto {
+                case_id: lc.case_id.id(),
+                tenant_id: lc.tenant_id.id(),
+                state: lc.state,
+                assigned_agent: lc.assigned_agent,
+                assigned_agent_display: agent_display_opt(lc.assigned_agent),
+                retry_count: lc.retry_count,
+                review_notice: notice.clone(),
+            })
+        }
+    }
+    let has_more: bool = total > end_idx
+    CaseListResponse {
+        tenant_id: scope.tenant_id().id(),
+        page: page_num,
+        page_size,
+        count: items.len(),
+        has_more,
+        items,
+    }
+}
+
+priv fn handle_get_case(
+    req: http.Request,
+    scope: orvexa.store.TenantScope,
+) -> (orvexa.domain.CaseId, CaseDetailResponse) needs { orvexa.store.Store } fails { ApiHttpError } {
+    let cid = parse_case_id_param(req)?
+    let (sc, pcase) = load_stored_case_or_404(scope, cid)?
+    (cid, lifecycle_to_detail_dto(sc.lifecycle, pcase.patient_id, false))
+}
+
+priv fn handle_process_case(
+    req: http.Request,
+    scope: orvexa.store.TenantScope,
+    state: ApiState,
+) -> (orvexa.domain.CaseId, CaseDetailResponse) needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+    orvexa.effects.HttpCall,
+    std.sys.Clock,
+} fails { ApiHttpError } {
+    let cid = parse_case_id_param(req)?
+    let (sc, pcase) = load_stored_case_or_404(scope, cid)?
+    let lc0 = move sc.lifecycle
+
+    let (lc_routed, decision): (orvexa.domain.CaseLifecycle, orvexa.agents.RoutingDecision) = match lc0.state {
+        .Intake => try {
+            orvexa.pipeline.route_case(scope, move lc0, pcase)?
+        } catch {
+            err => fail map_pipeline_error(err),
+        },
+        .Routed => {
+            let dec = if lc0.retry_count.to_u64() > 0u64 {
+                let prev_spec = match lc0.assessment {
+                    .Some(out) => out.specialty,
+                    .None => orvexa.agents.classify_case(pcase).specialty,
+                }
+                orvexa.agents.fallback_specialty_on_reject(prev_spec)
+            } else {
+                orvexa.agents.classify_case(pcase)
+            }
+            (move lc0, dec)
+        },
+        .Failed => {
+            let lc_intake = try {
+                orvexa.pipeline.retry_failed_case(scope, move lc0)?
+            } catch {
+                err => fail map_pipeline_error(err),
+            }
+            try {
+                orvexa.pipeline.route_case(scope, move lc_intake, pcase)?
+            } catch {
+                err => fail map_pipeline_error(err),
+            }
+        },
+        _ => fail api_err(409u16, "invalid_case_state", "case cannot be processed in its current state"),
+    }
+
+    let (lc_assigned, lease) = try {
+        orvexa.pipeline.assign_specialist_agent(scope, state.book, move lc_routed, decision)?
+    } catch {
+        err => fail map_pipeline_error(err),
+    }
+
+    let env = try {
+        orvexa.pipeline.retrieve_synthesize_to_review(
+            scope,
+            state.book,
+            move lease,
+            move lc_assigned,
+            pcase,
+            decision,
+            state.cfg.endpoints,
+            state.cfg.retry_cfg,
+        )?
+    } catch {
+        err => fail map_pipeline_error(err),
+    }
+
+    (cid, lifecycle_to_detail_dto(env.lifecycle, pcase.patient_id, false))
+}
+
+priv fn parse_clinician_action(move body: CaseReviewRequest) -> orvexa.pipeline.ClinicianAction fails { ApiHttpError } {
+    let .Some(clin_nz) = orvexa.domain.NonZeroId.check(body.clinician_id) else {
+        fail api_err(422u16, "invalid_clinician_signature", "clinician_id must be a non-zero integer")
+    }
+    let .Some(sig_nz) = orvexa.domain.NonZeroId.check(body.signature_id) else {
+        fail api_err(422u16, "invalid_clinician_signature", "signature_id must be a non-zero integer")
+    }
+    let clin_id = orvexa.domain.ClinicianId.new(clin_nz)
+    let sig_id = orvexa.domain.SignatureId.new(sig_nz)
+
+    if body.action == "accept" {
+        return .Accept { signature_id: sig_id, clinician_id: clin_id }
+    }
+    if body.action == "amend_and_sign" {
+        let .Some(raw_summary) = move body.edited_summary else {
+            fail api_err(422u16, "missing_edited_summary", "edited_summary is required for amend_and_sign")
+        }
+        let .Some(phi_summary) = orvexa.domain.PhiText.from_redacted(std.Redacted.new(move raw_summary)) else {
+            fail api_err(422u16, "invalid_edited_summary", "edited_summary must be 1..=16384 bytes")
+        }
+        return .EditAndSign { signature_id: sig_id, clinician_id: clin_id, edited_summary: phi_summary }
+    }
+    if body.action == "reject" {
+        return .Reject { signature_id: sig_id, clinician_id: clin_id }
+    }
+    fail api_err(422u16, "invalid_review_action", "action must be accept, amend_and_sign, or reject")
+}
+
+priv fn handle_review_case(
+    req: http.Request,
+    scope: orvexa.store.TenantScope,
+) -> (orvexa.domain.CaseId, CaseDetailResponse) needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+} fails { ApiHttpError } {
+    let cid = parse_case_id_param(req)?
+    let rev_req = decode_json_body<CaseReviewRequest>(req)?
+    let action = parse_clinician_action(move rev_req)?
+    let (sc, pcase) = load_stored_case_or_404(scope, cid)?
+
+    let next_lc = try {
+        orvexa.pipeline.apply_clinician_review(
+            scope,
+            move sc.lifecycle,
+            pcase.clone(),
+            move action,
+            .ForClinicianReviewDecisionSupportOnly,
+        )?
+    } catch {
+        err => fail map_pipeline_error(err),
+    }
+
+    (cid, lifecycle_to_detail_dto(next_lc, pcase.patient_id, false))
+}
+
+priv fn handle_release_case(
+    req: http.Request,
+    scope: orvexa.store.TenantScope,
+) -> (orvexa.domain.CaseId, CaseDetailResponse) needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+} fails { ApiHttpError } {
+    let cid = parse_case_id_param(req)?
+    let (sc, pcase) = load_stored_case_or_404(scope, cid)?
+
+    let rel = try {
+        orvexa.pipeline.release_assessment(
+            scope,
+            move sc.lifecycle,
+            pcase.clone(),
+            .ForClinicianReviewDecisionSupportOnly,
+        )?
+    } catch {
+        err => fail map_pipeline_error(err),
+    }
+
+    (cid, lifecycle_to_detail_dto(rel.lifecycle, pcase.patient_id, false))
+}
+
+priv const ROUTE_HEALTHZ: u32 = 1u32
+priv const ROUTE_CREATE_CASE: u32 = 2u32
+priv const ROUTE_LIST_CASES: u32 = 3u32
+priv const ROUTE_GET_CASE: u32 = 4u32
+priv const ROUTE_PROCESS_CASE: u32 = 5u32
+priv const ROUTE_REVIEW_CASE: u32 = 6u32
+priv const ROUTE_RELEASE_CASE: u32 = 7u32
+
+priv fn dispatch_api_request(req: http.Request, state: ApiState) -> http.Response needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.Rand,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+    orvexa.effects.HttpCall,
+    std.sys.Clock,
+    std.Log,
+} {
+    let req_id = next_request_id(state)
+    let method = req.method()
+
+    if req.match_status == 405u16 {
+        let env = ErrorEnvelope {
+            code: "method_not_allowed",
+            request_id: req_id.clone(),
+            message: "HTTP method not allowed on route",
+        }
+        log_api_outcome(.Warn, req_id, method, 405u16, "method_not_allowed", .None, .None)
+        return http.Response.json(405u16, env)
+            .with_header("Allow", req.allow)
+            .with_header("X-Request-Id", req_id)
+    }
+    if req.match_status == 404u16 || req.route_id() == http.NO_ROUTE {
+        return json_error_response(
+            req_id,
+            method,
+            api_err(404u16, "not_found", "endpoint not found"),
+            .None,
+            .None,
+        )
+    }
+
+    let rid: u32 = req.route_id()
+    if rid == ROUTE_HEALTHZ {
+        let body = HealthResponse {
+            status: "ok",
+            service_name: "orvexa-api",
+            loopback_only: true,
+        }
+        return json_ok_response(200u16, req_id, method, body, .None, .None)
+    }
+
+    let now_ns = orvexa.effects.Clock.now_ns()
+    let scope = match (try authenticate_tenant(req, state.cfg.auth, now_ns)) {
+        .Ok(s) => s,
+        .Err(err) => return json_error_response(req_id, method, err, .None, .None),
+    }
+    let tid = scope.tenant_id()
+
+    if rid == ROUTE_CREATE_CASE {
+        return match (try handle_intake_case(req, scope)) {
+            .Ok((st, dto)) => {
+                let cid_opt: Option<orvexa.domain.CaseId> = match orvexa.domain.NonZeroId.check(dto.case_id) {
+                    .Some(nz) => .Some(orvexa.domain.CaseId.new(nz)),
+                    .None => .None,
+                }
+                json_ok_response(st, req_id, method, dto, .Some(tid), cid_opt)
+            },
+            .Err(err) => json_error_response(req_id, method, err, .Some(tid), .None),
+        }
+    }
+
+    if rid == ROUTE_LIST_CASES {
+        return match (try handle_list_cases(req, scope)) {
+            .Ok(dto) => json_ok_response(200u16, req_id, method, dto, .Some(tid), .None),
+            .Err(err) => json_error_response(req_id, method, err, .Some(tid), .None),
+        }
+    }
+
+    if rid == ROUTE_GET_CASE {
+        return match (try handle_get_case(req, scope)) {
+            .Ok((cid, dto)) => json_ok_response(200u16, req_id, method, dto, .Some(tid), .Some(cid)),
+            .Err(err) => json_error_response(req_id, method, err, .Some(tid), .None),
+        }
+    }
+
+    if rid == ROUTE_PROCESS_CASE {
+        return match (try handle_process_case(req, scope, state)) {
+            .Ok((cid, dto)) => json_ok_response(200u16, req_id, method, dto, .Some(tid), .Some(cid)),
+            .Err(err) => json_error_response(req_id, method, err, .Some(tid), .None),
+        }
+    }
+
+    if rid == ROUTE_REVIEW_CASE {
+        return match (try handle_review_case(req, scope)) {
+            .Ok((cid, dto)) => json_ok_response(200u16, req_id, method, dto, .Some(tid), .Some(cid)),
+            .Err(err) => json_error_response(req_id, method, err, .Some(tid), .None),
+        }
+    }
+
+    if rid == ROUTE_RELEASE_CASE {
+        return match (try handle_release_case(req, scope)) {
+            .Ok((cid, dto)) => json_ok_response(200u16, req_id, method, dto, .Some(tid), .Some(cid)),
+            .Err(err) => json_error_response(req_id, method, err, .Some(tid), .None),
+        }
+    }
+
+    json_error_response(req_id, method, api_err(404u16, "not_found", "endpoint not found"), .Some(tid), .None)
+}
+
+/// Loopback-only HTTP/1.1 `http.App` layer exposing Orvexa's multi-tenant clinical API.
+pub layer OrvexaApiApp(move state: ApiState): http.App needs {
+    orvexa.store.Store,
+    orvexa.audit.AuditStore,
+    orvexa.effects.Clock,
+    orvexa.effects.Rand,
+    orvexa.effects.AuditSink,
+    orvexa.effects.Log,
+    orvexa.effects.HttpCall,
+    std.sys.Clock,
+    std.Log,
+} {
+    defer ApiState.close(move state)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", ROUTE_HEALTHZ)?
+        b.add(.Post, "/v1/cases", ROUTE_CREATE_CASE)?
+        b.add(.Get, "/v1/cases", ROUTE_LIST_CASES)?
+        b.add(.Get, "/v1/cases/{id}", ROUTE_GET_CASE)?
+        b.add(.Post, "/v1/cases/{id}/process", ROUTE_PROCESS_CASE)?
+        b.add(.Post, "/v1/cases/{id}/review", ROUTE_REVIEW_CASE)?
+        b.add(.Post, "/v1/cases/{id}/release", ROUTE_RELEASE_CASE)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        dispatch_api_request(req, state)
+    }
+}

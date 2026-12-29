@@ -1,0 +1,797 @@
+namespace orvexa.api
+
+// ---------------------------------------------------------------------------
+// In-Memory `std.Log` Capture Sink for PHI Grep-Assertion Tests
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct CapturedStdLogEntry {
+    pub level: std.log.Level,
+    pub target: str,
+    pub msg: str,
+    pub rendered_fields: str,
+}
+
+priv service TestStdLogCtrl {
+    fn entries() -> Vec<CapturedStdLogEntry>
+    fn count() -> u64
+}
+
+priv fn make_test_std_log_mutex() -> std.sync.Mutex<Vec<CapturedStdLogEntry>> {
+    std.sync.Mutex.new([])
+}
+
+priv fn render_fields(fields: [std.log.Field]) -> str {
+    let out: str = ""
+    for f in fields {
+        match f {
+            .Str(k, v) => out.push(" $k=$v"),
+            .Uint(k, v) => out.push(" $k=$v"),
+            .Int(k, v) => out.push(" $k=$v"),
+            .Float(k, v) => out.push(" $k=$v"),
+            .Bool(k, v) => out.push(" $k=$v"),
+        }
+    }
+    out
+}
+
+priv layer TestStdLog: std.Log, TestStdLogCtrl {
+    let state: std.sync.Mutex<Vec<CapturedStdLogEntry>> = make_test_std_log_mutex()
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool {
+        true
+    }
+
+    fn emit(
+        level: std.log.Level,
+        target: str,
+        _ctx: Option<std.log.SpanContext>,
+        msg: str,
+        fields: [std.log.Field],
+    ) {
+        let rendered = render_fields(fields)
+        state.with { mut xs =>
+            xs.push(CapturedStdLogEntry {
+                level,
+                target: target.clone(),
+                msg: msg.clone(),
+                rendered_fields: rendered,
+            })
+        }
+    }
+
+    fn begin_span(
+        level: std.log.Level,
+        target: str,
+        _parent: Option<std.log.SpanContext>,
+        name: str,
+        fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> {
+        let rendered = render_fields(fields)
+        state.with { mut xs =>
+            xs.push(CapturedStdLogEntry {
+                level,
+                target: target.clone(),
+                msg: "span:$name",
+                rendered_fields: rendered,
+            })
+        }
+        .None
+    }
+
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+
+    fn entries() -> Vec<CapturedStdLogEntry> {
+        state.with { mut xs => xs.clone() }
+    }
+
+    fn count() -> u64 {
+        state.with { mut xs => xs.len() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test Helpers
+// ---------------------------------------------------------------------------
+
+priv fn test_auth_cfg() -> ApiAuthConfig {
+    ApiAuthConfig.empty()
+        .with_token("tok_t10_active", orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(10)), true)
+        .with_token("tok_t20_active", orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(20)), true)
+        .with_token("tok_t30_suspended", orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(30)), false)
+}
+
+priv fn test_runtime_cfg(max_retries: u64 = 0u64) -> ApiRuntimeConfig {
+    ApiRuntimeConfig {
+        endpoints: orvexa.knowledge.KnowledgeEndpoints {},
+        retry_cfg: orvexa.knowledge.KnowledgeRetryConfig { max_retries },
+        auth: test_auth_cfg(),
+    }
+}
+
+priv fn make_medical_stub_cfg(rxnorm_status: u16) -> http.ClientStubConfig {
+    let rx_body = if rxnorm_status == 200u16 {
+        "{\"hits\":[{\"external_id\":\"RXNORM:1191\",\"snomed\":\"387458008\"}]}"
+    } else {
+        "{\"error\":\"rxnorm_unavailable\"}"
+    }
+    http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/pubmed" },
+            200u16,
+            "{\"hits\":[{\"external_id\":\"PMID:38910214\",\"icd10\":\"I21.0\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/openfda" },
+            200u16,
+            "{\"hits\":[{\"external_id\":\"FDA:NDC-0001\"}]}",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/rxnorm" },
+            rxnorm_status,
+            rx_body,
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/assess" },
+            200u16,
+            "{\"confidence\":\"High\",\"summary\":\"Structured decision support draft awaiting physician signature\"}",
+        ))
+}
+
+priv fn sample_intake_json(
+    patient_id: u64,
+    complaint: str,
+    notes: str,
+    spo2: u8 = 98u8,
+    sys: u16 = 136u16,
+    dia: u16 = 82u16,
+    case_id_opt: Option<u64> = .None,
+    tenant_id_opt: Option<u64> = .None,
+) -> str {
+    std.json.encode(CaseIntakeRequest {
+        tenant_id: tenant_id_opt,
+        case_id: case_id_opt,
+        patient_id,
+        age_months: 620u16,
+        vitals: VitalsDto {
+            heart_rate: 88u16,
+            systolic_bp: sys,
+            diastolic_bp: dia,
+            spo2,
+            resp_rate: 16u8,
+            temp_tenths_c: 370u16,
+        },
+        chief_complaint: complaint.clone(),
+        clinical_notes: notes.clone(),
+        suspected_icd10: .Some("I21.0"),
+        current_meds: [MedicationDoseDto {
+            snomed_code: "387458008",
+            dosage_mg: 81u32,
+        }],
+    })
+}
+
+priv fn decode_err_env(res: http.TestRes) -> ErrorEnvelope needs { std.test.Asserts } {
+    let opt: Option<ErrorEnvelope> = try res.json<ErrorEnvelope>()
+    match opt {
+        .Some(env) => env,
+        .None => {
+            std.test.fail_msg("expected valid ErrorEnvelope JSON")
+            ErrorEnvelope { code: "", request_id: "", message: "" }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gate 8 Tests
+// ---------------------------------------------------------------------------
+
+test "Gate 8 loopback bind validation refuses non-loopback and invalid ports" {
+    let ok_opts = validate_loopback_bind(ApiBindConfig {})?
+    assert ok_opts.addr == http.LOOPBACK
+    assert ok_opts.config.max_body == API_MAX_BODY_BYTES
+    assert DEFAULT_API_HOST == "127.0.0.1"
+    assert DEFAULT_API_PORT == 8080u16
+
+    let refused_any = try {
+        let _ = validate_loopback_bind(ApiBindConfig { bind_addr: http.ANY_ADDR })?
+        false
+    } catch {
+        ApiConfigError.NonLoopbackBindRefused => true,
+        ApiConfigError.InvalidPort => false,
+    }
+    assert refused_any
+
+    let refused_lan = try {
+        let _ = validate_loopback_bind(ApiBindConfig { bind_addr: 0x0a000001u32 })?
+        false
+    } catch {
+        ApiConfigError.NonLoopbackBindRefused => true,
+        ApiConfigError.InvalidPort => false,
+    }
+    assert refused_lan
+
+    let refused_host = try {
+        let _ = validate_loopback_bind(ApiBindConfig { bind_host: "0.0.0.0" })?
+        false
+    } catch {
+        ApiConfigError.NonLoopbackBindRefused => true,
+        ApiConfigError.InvalidPort => false,
+    }
+    assert refused_host
+
+    let refused_port0 = try {
+        let _ = validate_loopback_bind(ApiBindConfig { port: 0u16 })?
+        false
+    } catch {
+        ApiConfigError.InvalidPort => true,
+        ApiConfigError.NonLoopbackBindRefused => false,
+    }
+    assert refused_port0
+
+    let env_bad: Map<str, str> = Map.new()
+    env_bad.insert("ORVEXA_HOST", "192.168.1.50")
+    env_bad.insert("ORVEXA_PORT", "8080")
+    provide { orvexa.effects.Env.Fake(move env_bad) } {
+        let cfg = bind_config_from_env()?
+        let blocked = try {
+            let _ = validate_loopback_bind(cfg)?
+            false
+        } catch {
+            ApiConfigError.NonLoopbackBindRefused => true,
+            ApiConfigError.InvalidPort => false,
+        }
+        assert blocked
+    }
+}
+
+test "Gate 8 tenant auth rejection (401/403) and cross-tenant isolation" {
+    let now0 = orvexa.domain.EpochNs(1_700_000_000_000_000_000)
+    let state = ApiState.new(test_runtime_cfg())
+    let stub_cfg = make_medical_stub_cfg(200u16)
+    let body_ok = sample_intake_json(5001u64, "chest pain", "stable telemetry")
+
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Rand.Fake(100u64),
+        TestStdLog,
+        orvexa.effects.Log.Live,
+        AuditSinkStdLog,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        http.Client.Stub(move stub_cfg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+        OrvexaApiApp(move state),
+    } {
+        // /healthz is public & PHI-free
+        let r_hz = http.call_req(http.TestReq.get("/healthz"))
+        assert r_hz.status == 200u16
+        let hz = r_hz.json<HealthResponse>()?
+        assert hz.status == "ok" && hz.loopback_only
+
+        // Missing Authorization -> 401
+        let r_no_auth = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .header("Idempotency-Key", "k-noauth")
+                .body_json(body_ok),
+        )
+        assert r_no_auth.status == 401u16
+        assert decode_err_env(r_no_auth).code == "unauthorized"
+
+        // Wrong scheme -> 401
+        let r_basic = http.call_req(
+            http.TestReq.get("/v1/cases")
+                .header("Authorization", "Basic dXNlcjpwYXNz"),
+        )
+        assert r_basic.status == 401u16
+
+        // Unknown token -> 401
+        let r_bad_tok = http.call_req(
+            http.TestReq.get("/v1/cases").bearer("tok_forged_999"),
+        )
+        assert r_bad_tok.status == 401u16
+
+        // Suspended token -> 403
+        let r_susp = http.call_req(
+            http.TestReq.get("/v1/cases").bearer("tok_t30_suspended"),
+        )
+        assert r_susp.status == 403u16
+        assert decode_err_env(r_susp).code == "forbidden"
+
+        // Valid token for tenant 10 with mismatched X-Tenant-Id: 20 -> 403
+        let r_hdr_mm = http.call_req(
+            http.TestReq.get("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("X-Tenant-Id", "20"),
+        )
+        assert r_hdr_mm.status == 403u16
+        assert decode_err_env(r_hdr_mm).code == "forbidden"
+
+        // Valid token for tenant 10 with mismatched body tenant_id: 20 -> 403
+        let body_mm = sample_intake_json(5001u64, "chest pain", "notes", 98u8, 136u16, 82u16, .None, .Some(20u64))
+        let r_body_mm = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("Idempotency-Key", "k-mm")
+                .body_json(body_mm),
+        )
+        assert r_body_mm.status == 403u16
+
+        // Tenant 10 creates a case; Tenant 20 gets 404 on GET/process/review/release
+        let r_created = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("X-Tenant-Id", "10")
+                .header("Idempotency-Key", "k-t10-1")
+                .body_json(body_ok),
+        )
+        assert r_created.status == 201u16
+        let created_dto = r_created.json<CaseDetailResponse>()?
+        let cid = created_dto.case_id
+
+        assert http.call_req(http.TestReq.get("/v1/cases/$cid").bearer("tok_t20_active")).status == 404u16
+        assert http.call_req(http.TestReq.post("/v1/cases/$cid/process").bearer("tok_t20_active")).status == 404u16
+        assert http.call_req(
+            http.TestReq.post("/v1/cases/$cid/review")
+                .bearer("tok_t20_active")
+                .body_json("{\"action\":\"accept\",\"clinician_id\":1,\"signature_id\":1}"),
+        ).status == 404u16
+        assert http.call_req(http.TestReq.post("/v1/cases/$cid/release").bearer("tok_t20_active")).status == 404u16
+    }
+}
+
+test "Gate 8 idempotency replay, 409 conflict, and refined PageSize (1..=100) pagination" {
+    let now0 = orvexa.domain.EpochNs(1_700_000_000_000_001_000)
+    let state = ApiState.new(test_runtime_cfg())
+    let stub_cfg = make_medical_stub_cfg(200u16)
+
+    // Refined ApiPageSize boundary checks (1..=100)
+    assert ApiPageSize.check(0u16).is_none()
+    assert ApiPageSize.check(1u16).is_some()
+    assert ApiPageSize.check(100u16).is_some()
+    assert ApiPageSize.check(101u16).is_none()
+    assert ApiPageSize.check(200u16).is_none()
+
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Rand.Fake(200u64),
+        TestStdLog,
+        orvexa.effects.Log.Live,
+        AuditSinkStdLog,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        http.Client.Stub(move stub_cfg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+        OrvexaApiApp(move state),
+    } {
+        let p1 = sample_intake_json(6001u64, "dyspepsia", "no red flags")
+        let p2_diff = sample_intake_json(6002u64, "acute chest pain", "troponin pending")
+
+        // Missing Idempotency-Key -> 400
+        let r_missing_idem = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .body_json(p1),
+        )
+        assert r_missing_idem.status == 400u16
+        assert decode_err_env(r_missing_idem).code == "missing_idempotency_key"
+
+        // Initial create -> 201
+        let r1 = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("Idempotency-Key", "idem-shared-1")
+                .body_json(p1),
+        )
+        assert r1.status == 201u16
+        let d1 = r1.json<CaseDetailResponse>()?
+        assert !d1.idempotent_replay
+
+        // Same key + same payload -> 200 idempotent replay with exact same case_id
+        let r_replay = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("Idempotency-Key", "idem-shared-1")
+                .body_json(p1),
+        )
+        assert r_replay.status == 200u16
+        let d_rep = r_replay.json<CaseDetailResponse>()?
+        assert d_rep.idempotent_replay
+        assert d_rep.case_id == d1.case_id
+
+        // Same key + different payload -> 409 Conflict
+        let r_conflict = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("Idempotency-Key", "idem-shared-1")
+                .body_json(p2_diff),
+        )
+        assert r_conflict.status == 409u16
+        assert decode_err_env(r_conflict).code == "idempotency_conflict"
+
+        // Same key on DIFFERENT tenant (tenant 20) -> 201 (isolated idempotency namespace)
+        let r_t20 = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t20_active")
+                .header("Idempotency-Key", "idem-shared-1")
+                .body_json(p2_diff),
+        )
+        assert r_t20.status == 201u16
+        let d_t20 = r_t20.json<CaseDetailResponse>()?
+        assert d_t20.tenant_id == 20u64
+
+        // Add 2 more cases for tenant 10 (total 3 cases for tenant 10, 1 for tenant 20)
+        assert http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("Idempotency-Key", "idem-t10-2")
+                .body_json(p2_diff),
+        ).status == 201u16
+        assert http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("Idempotency-Key", "idem-t10-3")
+                .body_json(sample_intake_json(6003u64, "migraine", "aura")),
+        ).status == 201u16
+
+        // PageSize boundary rejections on GET /v1/cases
+        assert http.call_req(http.TestReq.get("/v1/cases?page_size=0").bearer("tok_t10_active")).status == 400u16
+        assert http.call_req(http.TestReq.get("/v1/cases?page_size=101").bearer("tok_t10_active")).status == 400u16
+        assert http.call_req(http.TestReq.get("/v1/cases?page_size=200").bearer("tok_t10_active")).status == 400u16
+        assert http.call_req(http.TestReq.get("/v1/cases?page_size=abc").bearer("tok_t10_active")).status == 400u16
+
+        // Valid boundaries: page_size=1 and page_size=100
+        let r_p1 = http.call_req(http.TestReq.get("/v1/cases?page=1&page_size=1").bearer("tok_t10_active"))
+        assert r_p1.status == 200u16
+        let l1 = r_p1.json<CaseListResponse>()?
+        assert l1.count == 1u64 && l1.has_more && l1.page_size == 1u16
+
+        let r_p100 = http.call_req(http.TestReq.get("/v1/cases?page_size=100").bearer("tok_t10_active"))
+        assert r_p100.status == 200u16
+        let l100 = r_p100.json<CaseListResponse>()?
+        assert l100.count == 3u64 && !l100.has_more && l100.tenant_id == 10u64
+        for item in l100.items {
+            assert item.tenant_id == 10u64
+            assert item.review_notice == "FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY"
+        }
+
+        let r_p2 = http.call_req(http.TestReq.get("/v1/cases?page=2&page_size=2").bearer("tok_t10_active"))
+        assert r_p2.status == 200u16
+        let l2 = r_p2.json<CaseListResponse>()?
+        assert l2.count == 1u64 && !l2.has_more
+    }
+}
+
+test "Gate 8 full intake -> process -> review -> release lifecycle, airlock enforcement, and Loopback" {
+    let now0 = orvexa.domain.EpochNs(1_700_000_000_000_002_000)
+    let state = ApiState.new(test_runtime_cfg())
+    // Simulate partial knowledge failure (RxNorm 503) -> ConfidenceBand degrades High -> Moderate
+    let stub_cfg = make_medical_stub_cfg(503u16)
+
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Rand.Fake(500u64),
+        TestStdLog,
+        orvexa.effects.Log.Live,
+        AuditSinkStdLog,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        http.Client.Stub(move stub_cfg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+        OrvexaApiApp(move state),
+    } {
+        // 1. Intake
+        let intake_body = sample_intake_json(7001u64, "chest pain", "substernal pressure")
+        let r_in = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("Idempotency-Key", "flow-1")
+                .body_json(intake_body),
+        )
+        assert r_in.status == 201u16
+        let d_in = r_in.json<CaseDetailResponse>()?
+        let cid = d_in.case_id
+        assert d_in.state == .Intake
+        assert d_in.review_notice == "FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY"
+
+        // Airlock: releasing before process/sign must fail 409
+        let r_rel_early = http.call_req(
+            http.TestReq.post("/v1/cases/$cid/release").bearer("tok_t10_active"),
+        )
+        assert r_rel_early.status == 409u16
+
+        // 2. Process (route -> specialist lease -> knowledge retrieval -> synthesis -> InReview)
+        let r_proc = http.call_req(
+            http.TestReq.post("/v1/cases/$cid/process").bearer("tok_t10_active"),
+        )
+        assert r_proc.status == 200u16
+        let d_proc = r_proc.json<CaseDetailResponse>()?
+        assert d_proc.state == .InReview
+        assert d_proc.assigned_agent == .Some(.CardiologyAgent)
+        assert d_proc.assigned_agent_display == .Some("Cardiology agent")
+        let .Some(assess) = d_proc.assessment else {
+            std.test.fail_msg("expected assessment")
+            return
+        }
+        assert assess.confidence == .Moderate
+        assert assess.citations.len() == 2u64
+        assert assess.for_clinician_review
+        assert assess.review_notice == "FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY"
+
+        // GET /v1/cases/{id} returns same assessment & notice
+        let r_get = http.call_req(http.TestReq.get("/v1/cases/$cid").bearer("tok_t10_active"))
+        assert r_get.status == 200u16
+        let d_get = r_get.json<CaseDetailResponse>()?
+        assert d_get.state == .InReview && d_get.assessment.is_some()
+
+        // Airlock: release in InReview (unsigned) MUST fail 409
+        let r_rel_unsigned = http.call_req(
+            http.TestReq.post("/v1/cases/$cid/release").bearer("tok_t10_active"),
+        )
+        assert r_rel_unsigned.status == 409u16
+        assert decode_err_env(r_rel_unsigned).code == "clinician_signature_required"
+
+        // 3. Reject -> reroutes to Routed (retry_count = 1), then re-process -> Internal Medicine agent
+        let r_rej = http.call_req(
+            http.TestReq.post("/v1/cases/$cid/review")
+                .bearer("tok_t10_active")
+                .body_json("{\"action\":\"reject\",\"clinician_id\":77,\"signature_id\":901}"),
+        )
+        assert r_rej.status == 200u16
+        let d_rej = r_rej.json<CaseDetailResponse>()?
+        assert d_rej.state == .Routed && d_rej.retry_count == 1u8
+
+        let r_proc2 = http.call_req(
+            http.TestReq.post("/v1/cases/$cid/process").bearer("tok_t10_active"),
+        )
+        assert r_proc2.status == 200u16
+        let d_proc2 = r_proc2.json<CaseDetailResponse>()?
+        assert d_proc2.state == .InReview
+        assert d_proc2.assigned_agent == .Some(.InternalMedicineAgent)
+
+        // Invalid review checks
+        assert http.call_req(
+            http.TestReq.post("/v1/cases/$cid/review")
+                .bearer("tok_t10_active")
+                .body_json("{\"action\":\"accept\",\"clinician_id\":0,\"signature_id\":902}"),
+        ).status == 422u16
+        assert http.call_req(
+            http.TestReq.post("/v1/cases/$cid/review")
+                .bearer("tok_t10_active")
+                .body_json("{\"action\":\"amend_and_sign\",\"clinician_id\":77,\"signature_id\":902}"),
+        ).status == 422u16
+        assert http.call_req(
+            http.TestReq.post("/v1/cases/$cid/review")
+                .bearer("tok_t10_active")
+                .body_json("{\"action\":\"bypass\",\"clinician_id\":77,\"signature_id\":902}"),
+        ).status == 422u16
+
+        // 4. Clinician amend_and_sign -> Signed
+        let r_sign = http.call_req(
+            http.TestReq.post("/v1/cases/$cid/review")
+                .bearer("tok_t10_active")
+                .body_json("{\"action\":\"amend_and_sign\",\"clinician_id\":77,\"signature_id\":902,\"edited_summary\":\"FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY | Clinician signed plan\"}"),
+        )
+        assert r_sign.status == 200u16
+        let d_sign = r_sign.json<CaseDetailResponse>()?
+        assert d_sign.state == .Signed
+        assert d_sign.signature is .Some(sig) && sig.decision == .EditedAndAccepted
+
+        // 5. Release -> Released
+        let r_rel = http.call_req(
+            http.TestReq.post("/v1/cases/$cid/release").bearer("tok_t10_active"),
+        )
+        assert r_rel.status == 200u16
+        let d_rel = r_rel.json<CaseDetailResponse>()?
+        assert d_rel.state == .Released
+        assert d_rel.review_notice == "FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY"
+
+        // Immutability: releasing or reviewing again fails 409
+        assert http.call_req(http.TestReq.post("/v1/cases/$cid/release").bearer("tok_t10_active")).status == 409u16
+        assert http.call_req(
+            http.TestReq.post("/v1/cases/$cid/review")
+                .bearer("tok_t10_active")
+                .body_json("{\"action\":\"accept\",\"clinician_id\":77,\"signature_id\":903}"),
+        ).status == 409u16
+    }
+
+    // Also verify OrvexaApiApp works over `http.Call.Loopback`
+    let state2 = ApiState.new(test_runtime_cfg())
+    let fake_http: Map<str, orvexa.effects.HttpResponseSpec> = Map.new()
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Rand.Fake(800u64),
+        TestStdLog,
+        orvexa.effects.Log.Live,
+        AuditSinkStdLog,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        orvexa.effects.HttpCall.Fake(move fake_http),
+        OrvexaApiApp(move state2),
+        http.Call.Loopback,
+    } {
+        let hz_resp = http.Call.execute(http.ClientRequest.get("http://127.0.0.1/healthz"))?
+        assert hz_resp.status == 200u16
+        let hz_body = hz_resp.text()?
+        assert hz_body.contains("\"loopback_only\":true")
+
+        let post_req = http.ClientRequest.post("http://127.0.0.1/v1/cases")
+            .with_bearer("tok_t10_active")?
+            .with_header("Idempotency-Key", "lb-1")?
+            .with_json_body(sample_intake_json(777u64, "headache", "photophobia"))
+        let post_resp = http.Call.execute(post_req)?
+        assert post_resp.status == 201u16
+    }
+}
+
+test "Gate 8 PHI grep-assertion: ZERO CANARY_ substrings in any HTTP error body or std.Log output" {
+    let now0 = orvexa.domain.EpochNs(1_700_000_000_000_003_000)
+    let state = ApiState.new(test_runtime_cfg())
+    let stub_cfg = make_medical_stub_cfg(200u16)
+    let canary_patient = "CANARY_PATIENT_JANE_DOE_SSN_999"
+    let canary_note = "CANARY_CASE_NOTE_CHEST_PAIN"
+    let canary_amend = "CANARY_AMEND_CLINICIAN_NOTE_555"
+
+    provide {
+        std.sys.Clock.Fixed,
+        orvexa.effects.Clock.Fixed(now0),
+        orvexa.effects.Rand.Fake(900u64),
+        TestStdLog,
+        orvexa.effects.Log.Live,
+        AuditSinkStdLog,
+        orvexa.store.Store.Memory,
+        orvexa.audit.AuditStore.Memory,
+        http.Client.Stub(move stub_cfg),
+        http.Call.FromClient,
+        orvexa.effects.HttpCall.Live,
+        OrvexaApiApp(move state),
+    } {
+        let error_bodies: Vec<str> = []
+
+        // 1. Unauthorized with canary PHI body -> 401
+        let e1 = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .header("Idempotency-Key", "k-unauth")
+                .body_json(sample_intake_json(1u64, canary_patient, canary_note)),
+        )
+        assert e1.status == 401u16
+        error_bodies.push(e1.body_text()?)
+
+        // 2. Forbidden suspended token with canary PHI body -> 403
+        let e2 = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t30_suspended")
+                .header("Idempotency-Key", "k-susp")
+                .body_json(sample_intake_json(1u64, canary_patient, canary_note)),
+        )
+        assert e2.status == 403u16
+        error_bodies.push(e2.body_text()?)
+
+        // 3. Missing Idempotency-Key with canary PHI -> 400
+        let e3 = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .body_json(sample_intake_json(1u64, canary_patient, canary_note)),
+        )
+        assert e3.status == 400u16
+        error_bodies.push(e3.body_text()?)
+
+        // 4. Malformed JSON carrying canary PHI + canary Idempotency-Key -> 422
+        let e4 = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("Idempotency-Key", "CANARY_IDEM_KEY_222")
+                .body_json("{\"chief_complaint\":\"$canary_patient\",\"bad\":"),
+        )
+        assert e4.status == 422u16
+        error_bodies.push(e4.body_text()?)
+
+        // 5. Invalid vitals (spo2=5, sys < dia) carrying canary PHI -> 422
+        let e5 = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("Idempotency-Key", "k-bad-vitals")
+                .body_json(sample_intake_json(2u64, canary_patient, canary_note, 5u8, 80u16, 120u16)),
+        )
+        assert e5.status == 422u16
+        error_bodies.push(e5.body_text()?)
+
+        // 6. Valid intake with canary PHI -> 201, followed by idempotency conflict (different canary PHI) -> 409
+        let ok_create = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("Idempotency-Key", "k-canary-ok")
+                .body_json(sample_intake_json(3u64, canary_patient, canary_note)),
+        )
+        assert ok_create.status == 201u16
+        let cid = ok_create.json<CaseDetailResponse>()?.case_id
+
+        let e6 = http.call_req(
+            http.TestReq.post("/v1/cases")
+                .bearer("tok_t10_active")
+                .header("Idempotency-Key", "k-canary-ok")
+                .body_json(sample_intake_json(4u64, "CANARY_CONFLICT_DIFF", canary_note)),
+        )
+        assert e6.status == 409u16
+        error_bodies.push(e6.body_text()?)
+
+        // 7. Process -> premature release (409) -> invalid review with canary PHI (422) -> valid amend_and_sign -> release
+        let proc_ok = http.call_req(
+            http.TestReq.post("/v1/cases/$cid/process").bearer("tok_t10_active"),
+        )
+        assert proc_ok.status == 200u16
+
+        let e7 = http.call_req(
+            http.TestReq.post("/v1/cases/$cid/release").bearer("tok_t10_active"),
+        )
+        assert e7.status == 409u16
+        error_bodies.push(e7.body_text()?)
+
+        let e8 = http.call_req(
+            http.TestReq.post("/v1/cases/$cid/review")
+                .bearer("tok_t10_active")
+                .body_json("{\"action\":\"invalid_act\",\"clinician_id\":77,\"signature_id\":1,\"edited_summary\":\"$canary_amend\"}"),
+        )
+        assert e8.status == 422u16
+        error_bodies.push(e8.body_text()?)
+
+        // 8. Query string & path & method errors containing canary strings
+        let e9 = http.call_req(
+            http.TestReq.get("/v1/cases?page_size=CANARY_QUERY_LEAK_111").bearer("tok_t10_active"),
+        )
+        assert e9.status == 400u16
+        error_bodies.push(e9.body_text()?)
+
+        let e10 = http.call_req(
+            http.TestReq.get("/v1/CANARY_PATH_LEAK_333").bearer("tok_t10_active"),
+        )
+        assert e10.status == 404u16
+        error_bodies.push(e10.body_text()?)
+
+        let e11 = http.call_req(
+            http.TestReq.delete("/v1/cases").bearer("tok_t10_active"),
+        )
+        assert e11.status == 405u16
+        error_bodies.push(e11.body_text()?)
+
+        // Complete valid amend_and_sign & release to ensure full happy-path logging is also PHI-free
+        assert http.call_req(
+            http.TestReq.post("/v1/cases/$cid/review")
+                .bearer("tok_t10_active")
+                .body_json("{\"action\":\"amend_and_sign\",\"clinician_id\":77,\"signature_id\":55,\"edited_summary\":\"$canary_amend\"}"),
+        ).status == 200u16
+        assert http.call_req(
+            http.TestReq.post("/v1/cases/$cid/release").bearer("tok_t10_active"),
+        ).status == 200u16
+
+        // Grep-assert ZERO occurrences of "CANARY_" in ALL HTTP error bodies
+        assert error_bodies.len() == 11u64
+        for eb in error_bodies {
+            let env = std.json.decode<ErrorEnvelope>(eb)?
+            assert !env.code.is_empty()
+            assert !env.request_id.is_empty()
+            assert !eb.contains("CANARY_")
+        }
+
+        // Grep-assert ZERO occurrences of "CANARY_" in ALL captured std.Log records
+        let logs = TestStdLogCtrl.entries()
+        assert logs.len() >= 10u64
+        for entry in logs {
+            let full_line = "${entry.target}|${entry.msg}|${entry.rendered_fields}"
+            assert !full_line.contains("CANARY_")
+        }
+    }
+}
