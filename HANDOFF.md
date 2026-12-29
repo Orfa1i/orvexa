@@ -83,3 +83,4 @@ All 12 checks passed sequentially on a fresh temporary `--db` store:
 3. `Store.Pg` decode never loads assessment/signature (pre-existing). Fix it and run P-2/P-7 against a live Postgres in Docker.
 4. P-4 idempotency on review/release; P-5 rate-limit keying; P-8 retrieval receipts.
 5. **Git:** `origin` = `Orfa1i/orvexa`, whose `main` has an unrelated 4-commit history. Nothing has been pushed. The user must decide: a new branch, or replacing `main`.
+6. **New defect (live run, 2026-12-29):** `case_id` / `signature_id` are random u64 values above 2^53 and are serialized as JSON numbers. JavaScript `JSON.parse` rounds them, so browser clients (including `web/app.js`) address the wrong case (404). Fix: serialize IDs as JSON strings, or cap generated IDs at 2^53. Live end-to-end demo script with stub upstreams: see this session's scratchpad (`stubs.mjs`, `demo.sh`). Not committed.
