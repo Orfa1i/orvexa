@@ -1,0 +1,651 @@
+namespace orvexa.verify
+
+/// Statechart-annotated lifecycle phase mirroring `orvexa.domain.AssessmentState`.
+@derive(Copy, Eq, Ord, Hash, Show, verify.Statechart)
+pub enum ModelPhase {
+    @verify.Statechart(initial: true, label: "Intake")
+    Intake,
+    @verify.Statechart(label: "Routed")
+    Routed,
+    @verify.Statechart(label: "Assigned")
+    Assigned,
+    @verify.Statechart(label: "Retrieving")
+    Retrieving,
+    @verify.Statechart(label: "Synthesized")
+    Synthesized,
+    @verify.Statechart(label: "InReview (For Clinician Review)")
+    InReview,
+    @verify.Statechart(label: "Rejected")
+    Rejected,
+    @verify.Statechart(label: "Signed")
+    Signed,
+    @verify.Statechart(terminal: true, label: "Released")
+    Released,
+    @verify.Statechart(label: "Failed")
+    Failed,
+}
+
+/// Converts `ModelPhase` to `orvexa.domain.AssessmentState`.
+pub fn ModelPhase.to_domain(p: ModelPhase) -> orvexa.domain.AssessmentState {
+    match p {
+        .Intake => .Intake,
+        .Routed => .Routed,
+        .Assigned => .Assigned,
+        .Retrieving => .Retrieving,
+        .Synthesized => .Synthesized,
+        .InReview => .InReview,
+        .Rejected => .Rejected,
+        .Signed => .Signed,
+        .Released => .Released,
+        .Failed => .Failed,
+    }
+}
+
+/// Converts `orvexa.domain.AssessmentState` to `ModelPhase`.
+pub fn ModelPhase.from_domain(s: orvexa.domain.AssessmentState) -> ModelPhase {
+    match s {
+        .Intake => .Intake,
+        .Routed => .Routed,
+        .Assigned => .Assigned,
+        .Retrieving => .Retrieving,
+        .Synthesized => .Synthesized,
+        .InReview => .InReview,
+        .Rejected => .Rejected,
+        .Signed => .Signed,
+        .Released => .Released,
+        .Failed => .Failed,
+    }
+}
+
+/// Representative specialist agents in the model (enough to test single-agent exclusivity and re-routing).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ModelAgent {
+    None,
+    Cardiology,
+    Neurology,
+}
+
+/// Converts `ModelAgent` to `orvexa.domain.AgentLabel` when assigned.
+pub fn ModelAgent.to_domain(a: ModelAgent) -> Option<orvexa.domain.AgentLabel> {
+    match a {
+        .None => .None,
+        .Cardiology => .Some(.CardiologyAgent),
+        .Neurology => .Some(.NeurologyAgent),
+    }
+}
+
+/// Converts `Option<orvexa.domain.AgentLabel>` to `ModelAgent`.
+pub fn ModelAgent.from_domain(a: Option<orvexa.domain.AgentLabel>) -> ModelAgent {
+    match a {
+        .None => .None,
+        .Some(.CardiologyAgent) => .Cardiology,
+        .Some(.NeurologyAgent) => .Neurology,
+        .Some(_) => .Cardiology,
+    }
+}
+
+/// Clinician signature status in the model.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ModelSig {
+    None,
+    Accepted,
+    EditedAndAccepted,
+}
+
+/// Converts `Option<orvexa.domain.SignatureRecord>` to `ModelSig`.
+pub fn ModelSig.from_domain(sig: Option<orvexa.domain.SignatureRecord>) -> ModelSig {
+    match sig {
+        .None => .None,
+        .Some(rec) => match rec.decision {
+            .Accepted => .Accepted,
+            .EditedAndAccepted => .EditedAndAccepted,
+            .Rejected => .None,
+        },
+    }
+}
+
+/// Formal state of a single clinical case across `AssessmentState`, active `AgentLease`s,
+/// assessment content revision, clinician signature, immutability latch, and retry budget.
+@derive(Copy, Eq, Ord, Hash, verify.Statechart)
+pub struct OrvexaState {
+    pub phase: ModelPhase,
+    pub assigned_agent: ModelAgent,
+    pub active_leases: u8,
+    pub has_citations: bool,
+    pub for_clinician_review: bool,
+    pub content_rev: u8,
+    pub sig: ModelSig,
+    pub signed_content_rev: u8,
+    pub signed_sig: ModelSig,
+    pub retry_count: u8,
+    pub legal_state: bool,
+}
+
+/// Actions offered to the formal model and conformance SUT (both legal and adversarial transitions).
+@derive(Copy, Eq, Ord, Hash)
+pub enum OrvexaAct {
+    Route,
+    AssignCardiology,
+    AssignNeurology,
+    StartRetrieve,
+    Synthesize,
+    EnterReview,
+    AcceptAndSign,
+    EditAndSign,
+    RejectInReview,
+    RerouteRejected,
+    Release,
+    FailStep,
+    RetryFailed,
+    BypassRelease,
+    SignWithoutSig,
+    SignWithRejectedSig,
+    DoubleAssignOther,
+    ReleaseWithEditedContent,
+    EditAfterSignOrRelease,
+}
+
+/// Model modes: `Sound` enforces all clinical safety invariants; mutants intentionally break one law
+/// each so `verify.breaks` proves none of our invariant checks are vacuous.
+@derive(Copy, Eq)
+pub enum ModelVariant {
+    Sound,
+    MutantUnsignedRelease,
+    MutantDoubleAssign,
+    MutantMutateAfterSign,
+    MutantIllegalFailRecovery,
+}
+
+/// `pkg/verify` specification model for Orvexa's clinical assessment state machine.
+@derive(Copy)
+pub struct OrvexaModel {
+    pub variant: ModelVariant = .Sound,
+}
+
+impl verify.Named<OrvexaAct> for OrvexaModel {
+    fn action_name(_m: Self, a: OrvexaAct) -> str {
+        match a {
+            .Route => "route",
+            .AssignCardiology => "assign_cardiology",
+            .AssignNeurology => "assign_neurology",
+            .StartRetrieve => "start_retrieve",
+            .Synthesize => "synthesize",
+            .EnterReview => "enter_review",
+            .AcceptAndSign => "accept_and_sign",
+            .EditAndSign => "edit_and_sign",
+            .RejectInReview => "reject_in_review",
+            .RerouteRejected => "reroute_rejected",
+            .Release => "release",
+            .FailStep => "fail_step",
+            .RetryFailed => "retry_failed",
+            .BypassRelease => "bypass_release",
+            .SignWithoutSig => "sign_without_sig",
+            .SignWithRejectedSig => "sign_with_rejected_sig",
+            .DoubleAssignOther => "double_assign_other",
+            .ReleaseWithEditedContent => "release_with_edited_content",
+            .EditAfterSignOrRelease => "edit_after_sign_or_release",
+        }
+    }
+}
+
+priv fn model_transition_is_legal(from: ModelPhase, to: ModelPhase) -> bool {
+    orvexa.domain.is_legal_transition(from.to_domain(), to.to_domain())
+}
+
+impl verify.Model<OrvexaState, OrvexaAct> for OrvexaModel {
+    fn init(_m: Self, mut out: Vec<OrvexaState>) {
+        out.push(OrvexaState {
+            phase: .Intake,
+            assigned_agent: .None,
+            active_leases: 0u8,
+            has_citations: false,
+            for_clinician_review: false,
+            content_rev: 0u8,
+            sig: .None,
+            signed_content_rev: 0u8,
+            signed_sig: .None,
+            retry_count: 0u8,
+            legal_state: true,
+        })
+    }
+
+    fn actions(m: Self, s: OrvexaState, mut out: Vec<OrvexaAct>) {
+        match s.phase {
+            .Intake => {
+                out.push(.Route)
+                out.push(.FailStep)
+                out.push(.BypassRelease)
+            },
+            .Routed => {
+                out.push(.AssignCardiology)
+                out.push(.AssignNeurology)
+                out.push(.FailStep)
+                out.push(.BypassRelease)
+            },
+            .Assigned => {
+                out.push(.StartRetrieve)
+                out.push(.FailStep)
+                out.push(.DoubleAssignOther)
+                out.push(.BypassRelease)
+            },
+            .Retrieving => {
+                out.push(.Synthesize)
+                out.push(.FailStep)
+                out.push(.DoubleAssignOther)
+                out.push(.BypassRelease)
+            },
+            .Synthesized => {
+                out.push(.EnterReview)
+                out.push(.FailStep)
+                out.push(.DoubleAssignOther)
+                out.push(.BypassRelease)
+            },
+            .InReview => {
+                out.push(.AcceptAndSign)
+                out.push(.EditAndSign)
+                out.push(.RejectInReview)
+                out.push(.FailStep)
+                out.push(.BypassRelease)
+                out.push(.SignWithoutSig)
+                out.push(.SignWithRejectedSig)
+                out.push(.DoubleAssignOther)
+            },
+            .Rejected => {
+                out.push(.RerouteRejected)
+                out.push(.BypassRelease)
+                out.push(.FailStep)
+            },
+            .Signed => {
+                out.push(.Release)
+                out.push(.ReleaseWithEditedContent)
+                out.push(.EditAfterSignOrRelease)
+                out.push(.FailStep)
+            },
+            .Released => {
+                out.push(.EditAfterSignOrRelease)
+                out.push(.FailStep)
+                if m.variant is .MutantDoubleAssign {
+                    out.push(.AssignCardiology)
+                }
+            },
+            .Failed => {
+                out.push(.RetryFailed)
+                out.push(.BypassRelease)
+                if m.variant is .MutantIllegalFailRecovery {
+                    out.push(.Release)
+                }
+            },
+        }
+    }
+
+    fn step(m: Self, s: OrvexaState, a: OrvexaAct) -> Option<OrvexaState> {
+        match a {
+            .Route => {
+                if !(s.phase is .Intake) { return .None }
+                .Some(OrvexaState {
+                    phase: .Routed,
+                    assigned_agent: .None,
+                    active_leases: 0u8,
+                    has_citations: s.has_citations,
+                    for_clinician_review: s.for_clinician_review,
+                    content_rev: s.content_rev,
+                    sig: s.sig,
+                    signed_content_rev: s.signed_content_rev,
+                    signed_sig: s.signed_sig,
+                    retry_count: s.retry_count,
+                    legal_state: model_transition_is_legal(s.phase, .Routed),
+                })
+            },
+            .AssignCardiology => {
+                if !(s.phase is .Routed) { return .None }
+                if !(s.assigned_agent is .None) || s.active_leases != 0u8 { return .None }
+                .Some(OrvexaState {
+                    phase: .Assigned,
+                    assigned_agent: .Cardiology,
+                    active_leases: 1u8,
+                    has_citations: s.has_citations,
+                    for_clinician_review: s.for_clinician_review,
+                    content_rev: s.content_rev,
+                    sig: s.sig,
+                    signed_content_rev: s.signed_content_rev,
+                    signed_sig: s.signed_sig,
+                    retry_count: s.retry_count,
+                    legal_state: model_transition_is_legal(s.phase, .Assigned),
+                })
+            },
+            .AssignNeurology => {
+                if !(s.phase is .Routed) { return .None }
+                if !(s.assigned_agent is .None) || s.active_leases != 0u8 { return .None }
+                .Some(OrvexaState {
+                    phase: .Assigned,
+                    assigned_agent: .Neurology,
+                    active_leases: 1u8,
+                    has_citations: s.has_citations,
+                    for_clinician_review: s.for_clinician_review,
+                    content_rev: s.content_rev,
+                    sig: s.sig,
+                    signed_content_rev: s.signed_content_rev,
+                    signed_sig: s.signed_sig,
+                    retry_count: s.retry_count,
+                    legal_state: model_transition_is_legal(s.phase, .Assigned),
+                })
+            },
+            .StartRetrieve => {
+                if !(s.phase is .Assigned) || (s.assigned_agent is .None) { return .None }
+                .Some(OrvexaState {
+                    phase: .Retrieving,
+                    assigned_agent: s.assigned_agent,
+                    active_leases: s.active_leases,
+                    has_citations: s.has_citations,
+                    for_clinician_review: s.for_clinician_review,
+                    content_rev: s.content_rev,
+                    sig: s.sig,
+                    signed_content_rev: s.signed_content_rev,
+                    signed_sig: s.signed_sig,
+                    retry_count: s.retry_count,
+                    legal_state: model_transition_is_legal(s.phase, .Retrieving),
+                })
+            },
+            .Synthesize => {
+                if !(s.phase is .Retrieving) || (s.assigned_agent is .None) { return .None }
+                .Some(OrvexaState {
+                    phase: .Synthesized,
+                    assigned_agent: s.assigned_agent,
+                    active_leases: s.active_leases,
+                    has_citations: true,
+                    for_clinician_review: true,
+                    content_rev: 1u8,
+                    sig: s.sig,
+                    signed_content_rev: s.signed_content_rev,
+                    signed_sig: s.signed_sig,
+                    retry_count: s.retry_count,
+                    legal_state: model_transition_is_legal(s.phase, .Synthesized),
+                })
+            },
+            .EnterReview => {
+                if !(s.phase is .Synthesized) || !s.has_citations || (s.assigned_agent is .None) {
+                    return .None
+                }
+                .Some(OrvexaState {
+                    phase: .InReview,
+                    assigned_agent: s.assigned_agent,
+                    active_leases: 0u8,
+                    has_citations: s.has_citations,
+                    for_clinician_review: true,
+                    content_rev: s.content_rev,
+                    sig: s.sig,
+                    signed_content_rev: s.signed_content_rev,
+                    signed_sig: s.signed_sig,
+                    retry_count: s.retry_count,
+                    legal_state: model_transition_is_legal(s.phase, .InReview),
+                })
+            },
+            .AcceptAndSign => {
+                if !(s.phase is .InReview) || !s.has_citations || (s.assigned_agent is .None) {
+                    return .None
+                }
+                .Some(OrvexaState {
+                    phase: .Signed,
+                    assigned_agent: s.assigned_agent,
+                    active_leases: 0u8,
+                    has_citations: s.has_citations,
+                    for_clinician_review: s.for_clinician_review,
+                    content_rev: s.content_rev,
+                    sig: .Accepted,
+                    signed_content_rev: s.content_rev,
+                    signed_sig: .Accepted,
+                    retry_count: s.retry_count,
+                    legal_state: model_transition_is_legal(s.phase, .Signed),
+                })
+            },
+            .EditAndSign => {
+                if !(s.phase is .InReview) || !s.has_citations || (s.assigned_agent is .None) {
+                    return .None
+                }
+                .Some(OrvexaState {
+                    phase: .Signed,
+                    assigned_agent: s.assigned_agent,
+                    active_leases: 0u8,
+                    has_citations: s.has_citations,
+                    for_clinician_review: s.for_clinician_review,
+                    content_rev: 2u8,
+                    sig: .EditedAndAccepted,
+                    signed_content_rev: 2u8,
+                    signed_sig: .EditedAndAccepted,
+                    retry_count: s.retry_count,
+                    legal_state: model_transition_is_legal(s.phase, .Signed),
+                })
+            },
+            .RejectInReview => {
+                if !(s.phase is .InReview) || !s.has_citations || (s.assigned_agent is .None) {
+                    return .None
+                }
+                .Some(OrvexaState {
+                    phase: .Rejected,
+                    assigned_agent: s.assigned_agent,
+                    active_leases: 0u8,
+                    has_citations: s.has_citations,
+                    for_clinician_review: s.for_clinician_review,
+                    content_rev: s.content_rev,
+                    sig: .None,
+                    signed_content_rev: s.signed_content_rev,
+                    signed_sig: s.signed_sig,
+                    retry_count: s.retry_count,
+                    legal_state: model_transition_is_legal(s.phase, .Rejected),
+                })
+            },
+            .RerouteRejected => {
+                if !(s.phase is .Rejected) || s.retry_count >= 5u8 {
+                    return .None
+                }
+                .Some(OrvexaState {
+                    phase: .Routed,
+                    assigned_agent: .None,
+                    active_leases: 0u8,
+                    has_citations: s.has_citations,
+                    for_clinician_review: s.for_clinician_review,
+                    content_rev: s.content_rev,
+                    sig: .None,
+                    signed_content_rev: s.signed_content_rev,
+                    signed_sig: s.signed_sig,
+                    retry_count: s.retry_count + 1u8,
+                    legal_state: model_transition_is_legal(s.phase, .Routed),
+                })
+            },
+            .Release => {
+                if (m.variant is .MutantIllegalFailRecovery) && (s.phase is .Failed) {
+                    return .Some(OrvexaState {
+                        phase: .Released,
+                        assigned_agent: s.assigned_agent,
+                        active_leases: 0u8,
+                        has_citations: s.has_citations,
+                        for_clinician_review: s.for_clinician_review,
+                        content_rev: s.content_rev,
+                        sig: s.sig,
+                        signed_content_rev: s.signed_content_rev,
+                        signed_sig: s.signed_sig,
+                        retry_count: s.retry_count,
+                        legal_state: model_transition_is_legal(s.phase, .Released),
+                    })
+                }
+                if !(s.phase is .Signed) { return .None }
+                if (s.sig is .None) || !s.has_citations || (s.assigned_agent is .None) { return .None }
+                .Some(OrvexaState {
+                    phase: .Released,
+                    assigned_agent: s.assigned_agent,
+                    active_leases: 0u8,
+                    has_citations: s.has_citations,
+                    for_clinician_review: s.for_clinician_review,
+                    content_rev: s.content_rev,
+                    sig: s.sig,
+                    signed_content_rev: s.signed_content_rev,
+                    signed_sig: s.signed_sig,
+                    retry_count: s.retry_count,
+                    legal_state: model_transition_is_legal(s.phase, .Released),
+                })
+            },
+            .FailStep => {
+                let can_fail = s.phase is .Intake | .Routed | .Assigned | .Retrieving | .Synthesized | .InReview
+                if !can_fail { return .None }
+                .Some(OrvexaState {
+                    phase: .Failed,
+                    assigned_agent: s.assigned_agent,
+                    active_leases: 0u8,
+                    has_citations: s.has_citations,
+                    for_clinician_review: s.for_clinician_review,
+                    content_rev: s.content_rev,
+                    sig: s.sig,
+                    signed_content_rev: s.signed_content_rev,
+                    signed_sig: s.signed_sig,
+                    retry_count: s.retry_count,
+                    legal_state: model_transition_is_legal(s.phase, .Failed),
+                })
+            },
+            .RetryFailed => {
+                if !(s.phase is .Failed) || s.retry_count >= 5u8 {
+                    return .None
+                }
+                .Some(OrvexaState {
+                    phase: .Intake,
+                    assigned_agent: .None,
+                    active_leases: 0u8,
+                    has_citations: s.has_citations,
+                    for_clinician_review: s.for_clinician_review,
+                    content_rev: s.content_rev,
+                    sig: .None,
+                    signed_content_rev: s.signed_content_rev,
+                    signed_sig: s.signed_sig,
+                    retry_count: s.retry_count + 1u8,
+                    legal_state: model_transition_is_legal(s.phase, .Intake),
+                })
+            },
+            .BypassRelease => {
+                if (m.variant is .MutantUnsignedRelease) && (s.phase is .InReview) {
+                    return .Some(OrvexaState {
+                        phase: .Released,
+                        assigned_agent: s.assigned_agent,
+                        active_leases: 0u8,
+                        has_citations: s.has_citations,
+                        for_clinician_review: s.for_clinician_review,
+                        content_rev: s.content_rev,
+                        sig: .None,
+                        signed_content_rev: s.signed_content_rev,
+                        signed_sig: s.signed_sig,
+                        retry_count: s.retry_count,
+                        legal_state: true,
+                    })
+                }
+                .None
+            },
+            .SignWithoutSig => .None,
+            .SignWithRejectedSig => .None,
+            .DoubleAssignOther => {
+                if (m.variant is .MutantDoubleAssign) && (s.phase is .Assigned | .Retrieving) {
+                    return .Some(OrvexaState {
+                        phase: s.phase,
+                        assigned_agent: .Neurology,
+                        active_leases: s.active_leases + 1u8,
+                        has_citations: s.has_citations,
+                        for_clinician_review: s.for_clinician_review,
+                        content_rev: s.content_rev,
+                        sig: s.sig,
+                        signed_content_rev: s.signed_content_rev,
+                        signed_sig: s.signed_sig,
+                        retry_count: s.retry_count,
+                        legal_state: s.legal_state,
+                    })
+                }
+                .None
+            },
+            .ReleaseWithEditedContent => {
+                if (m.variant is .MutantMutateAfterSign) && (s.phase is .Signed) {
+                    return .Some(OrvexaState {
+                        phase: .Released,
+                        assigned_agent: s.assigned_agent,
+                        active_leases: 0u8,
+                        has_citations: s.has_citations,
+                        for_clinician_review: s.for_clinician_review,
+                        content_rev: 3u8,
+                        sig: s.sig,
+                        signed_content_rev: s.signed_content_rev,
+                        signed_sig: s.signed_sig,
+                        retry_count: s.retry_count,
+                        legal_state: true,
+                    })
+                }
+                .None
+            },
+            .EditAfterSignOrRelease => {
+                if (m.variant is .MutantMutateAfterSign) && (s.phase is .Released) {
+                    return .Some(OrvexaState {
+                        phase: .InReview,
+                        assigned_agent: s.assigned_agent,
+                        active_leases: 0u8,
+                        has_citations: s.has_citations,
+                        for_clinician_review: s.for_clinician_review,
+                        content_rev: 3u8,
+                        sig: s.sig,
+                        signed_content_rev: s.signed_content_rev,
+                        signed_sig: s.signed_sig,
+                        retry_count: s.retry_count,
+                        legal_state: false,
+                    })
+                }
+                .None
+            },
+        }
+    }
+
+    fn check(_m: Self, s: OrvexaState, mut broken: Vec<verify.FailureId>) {
+        // Invariant (1): No assessment can reach `Released` without a clinician signature,
+        // citations, and explicit decision-support review state.
+        if s.phase is .Released {
+            if (s.sig is .None) || !s.has_citations || !s.for_clinician_review {
+                broken.push(verify.FailureId.invariant("release", verify.FailureKind.Custom("unsigned_release")))
+            }
+        }
+        if s.phase is .Signed {
+            if (s.sig is .None) || !s.has_citations || !s.for_clinician_review {
+                broken.push(verify.FailureId.invariant("sign", verify.FailureKind.Custom("missing_signature")))
+            }
+        }
+
+        // Invariant (2): No case is ever assigned to two specialist agents at once,
+        // and leases are never leaked outside active specialist processing stages.
+        if s.active_leases > 1u8 {
+            broken.push(verify.FailureId.invariant("lease", verify.FailureKind.Custom("double_assignment")))
+        }
+        if s.phase is .Assigned | .Retrieving | .Synthesized {
+            if s.active_leases != 1u8 || (s.assigned_agent is .None) {
+                broken.push(verify.FailureId.invariant("lease", verify.FailureKind.Custom("lease_state_mismatch")))
+            }
+        } else {
+            if s.active_leases != 0u8 {
+                broken.push(verify.FailureId.invariant("lease", verify.FailureKind.Custom("leaked_lease")))
+            }
+        }
+
+        // Invariant (3): Once `Signed` or `Released`, assessment content and signature are immutable.
+        if s.signed_content_rev != 0u8 || !(s.signed_sig is .None) {
+            let locked_phase = s.phase is .Signed | .Released
+            if !locked_phase || s.content_rev != s.signed_content_rev || s.sig != s.signed_sig {
+                broken.push(verify.FailureId.invariant("immutability", verify.FailureKind.Custom("mutated_after_sign")))
+            }
+        }
+
+        // Invariant (4): Every error and retry path returns to a legal state within retry budget.
+        if !s.legal_state || s.retry_count > 5u8 {
+            broken.push(verify.FailureId.invariant("error_retry", verify.FailureKind.Custom("illegal_recovery_state")))
+        }
+        if s.phase is .Intake | .Routed {
+            if !(s.assigned_agent is .None) || !(s.sig is .None) {
+                broken.push(verify.FailureId.invariant("error_retry", verify.FailureKind.Custom("dirty_reset_state")))
+            }
+        }
+        if s.phase is .Failed | .Rejected {
+            if !(s.sig is .None) || s.active_leases != 0u8 {
+                broken.push(verify.FailureId.invariant("error_retry", verify.FailureKind.Custom("dirty_error_state")))
+            }
+        }
+    }
+}

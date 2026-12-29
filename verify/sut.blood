@@ -1,0 +1,264 @@
+namespace orvexa.verify
+
+/// Conformance System-Under-Test bridging the real `orvexa.domain.CaseLifecycle` state machine
+/// (with `AgentLease` mutual-exclusion tracking matching `orvexa.pipeline.LeaseBook`) to `verify.Sut`.
+pub struct DomainLifecycleSut {
+    priv lc: orvexa.domain.CaseLifecycle,
+    priv active_leases: u8,
+    priv signed_content_rev: u8,
+    priv signed_sig: ModelSig,
+    priv legal_state: bool,
+}
+
+priv fn sut_initial_lifecycle() -> orvexa.domain.CaseLifecycle {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(1))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(1))
+    orvexa.domain.CaseLifecycle.new(cid, tid)
+}
+
+/// Constructs a fresh `DomainLifecycleSut` at `AssessmentState.Intake`.
+pub fn DomainLifecycleSut.new() -> DomainLifecycleSut {
+    DomainLifecycleSut {
+        lc: sut_initial_lifecycle(),
+        active_leases: 0u8,
+        signed_content_rev: 0u8,
+        signed_sig: .None,
+        legal_state: true,
+    }
+}
+
+priv fn sut_make_assessment(agent: orvexa.domain.AgentLabel, tag: str) -> orvexa.domain.AssessmentOutput fails { verify.Refused } {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(1))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(1))
+    let specialty: orvexa.domain.Specialty = match agent {
+        .InternalMedicineAgent => .InternalMedicine,
+        .CardiologyAgent => .Cardiology,
+        .NeurologyAgent => .Neurology,
+        .PaediatricsAgent => .Paediatrics,
+        .EmergencyMedicineAgent => .EmergencyMedicine,
+    }
+    let .Some(cit_id) = orvexa.domain.ExternalRefId.check("PMID:38910214") else {
+        fail verify.Refused {}
+    }
+    let .Some(summary) = orvexa.domain.PhiText.from_redacted(std.Redacted.new(tag.clone())) else {
+        fail verify.Refused {}
+    }
+    orvexa.domain.AssessmentOutput {
+        case_id: cid,
+        tenant_id: tid,
+        specialty,
+        agent_label: agent,
+        confidence: .High,
+        source_mask: orvexa.domain.SOURCE_MASK_ALL,
+        citations: [orvexa.domain.Citation { source: .PubMed, external_id: cit_id }],
+        summary,
+        for_clinician_review: true,
+    }
+}
+
+priv fn sut_make_sig(decision: orvexa.domain.ReviewDecision) -> orvexa.domain.SignatureRecord {
+    orvexa.domain.SignatureRecord {
+        signature_id: orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(500)),
+        clinician_id: orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(9)),
+        signed_at_ns: orvexa.domain.EpochNs(1_700_000_000_000_000_000),
+        decision,
+    }
+}
+
+priv fn sut_transition(
+    move lc: orvexa.domain.CaseLifecycle,
+    next: orvexa.domain.AssessmentState,
+    move payload: orvexa.domain.TransitionPayload = orvexa.domain.TransitionPayload {},
+) -> orvexa.domain.CaseLifecycle fails { verify.Refused } {
+    try {
+        orvexa.domain.CaseLifecycle.transition(move lc, next, move payload)?
+    } catch {
+        _ => fail verify.Refused {},
+    }
+}
+
+priv fn sut_content_rev(out_opt: Option<orvexa.domain.AssessmentOutput>) -> u8 {
+    match out_opt {
+        .None => 0u8,
+        .Some(out) => {
+            let s: view str = orvexa.domain.PhiText.expose_view(out.summary)
+            if s == "rev1" {
+                1u8
+            } else if s == "rev2" {
+                2u8
+            } else {
+                3u8
+            }
+        },
+    }
+}
+
+impl verify.Sut<OrvexaState, OrvexaAct> for DomainLifecycleSut {
+    fn reset(mut sut: Self) {
+        sut.lc = sut_initial_lifecycle()
+        sut.active_leases = 0u8
+        sut.signed_content_rev = 0u8
+        sut.signed_sig = .None
+        sut.legal_state = true
+    }
+
+    fn observe(sut: Self) -> OrvexaState {
+        let has_citations = match sut.lc.assessment {
+            .Some(out) => !out.citations.is_empty(),
+            .None => false,
+        }
+        let for_review = match sut.lc.assessment {
+            .Some(out) => out.for_clinician_review,
+            .None => false,
+        }
+        OrvexaState {
+            phase: ModelPhase.from_domain(sut.lc.state),
+            assigned_agent: ModelAgent.from_domain(sut.lc.assigned_agent),
+            active_leases: sut.active_leases,
+            has_citations,
+            for_clinician_review: for_review,
+            content_rev: sut_content_rev(sut.lc.assessment),
+            sig: ModelSig.from_domain(sut.lc.signature),
+            signed_content_rev: sut.signed_content_rev,
+            signed_sig: sut.signed_sig,
+            retry_count: sut.lc.retry_count.to_u64().to_u8(),
+            legal_state: sut.legal_state,
+        }
+    }
+
+    fn apply(mut sut: Self, a: OrvexaAct) fails { verify.Refused } {
+        let cur: orvexa.domain.CaseLifecycle = sut.lc.clone()
+        let cur_agent: orvexa.domain.AgentLabel = cur.assigned_agent ?? .CardiologyAgent
+        match a {
+            .Route => {
+                sut.lc = sut_transition(move cur, .Routed)?
+                sut.active_leases = 0u8
+            },
+            .AssignCardiology => {
+                if sut.active_leases != 0u8 { fail verify.Refused {} }
+                sut.lc = sut_transition(
+                    move cur,
+                    .Assigned,
+                    orvexa.domain.TransitionPayload { agent: .Some(.CardiologyAgent) },
+                )?
+                sut.active_leases = 1u8
+            },
+            .AssignNeurology => {
+                if sut.active_leases != 0u8 { fail verify.Refused {} }
+                sut.lc = sut_transition(
+                    move cur,
+                    .Assigned,
+                    orvexa.domain.TransitionPayload { agent: .Some(.NeurologyAgent) },
+                )?
+                sut.active_leases = 1u8
+            },
+            .StartRetrieve => {
+                sut.lc = sut_transition(move cur, .Retrieving)?
+            },
+            .Synthesize => {
+                let out = sut_make_assessment(cur_agent, "rev1")?
+                sut.lc = sut_transition(
+                    move cur,
+                    .Synthesized,
+                    orvexa.domain.TransitionPayload { assessment: .Some(move out) },
+                )?
+            },
+            .EnterReview => {
+                sut.lc = sut_transition(move cur, .InReview)?
+                sut.active_leases = 0u8
+            },
+            .AcceptAndSign => {
+                let sig = sut_make_sig(.Accepted)
+                sut.lc = sut_transition(
+                    move cur,
+                    .Signed,
+                    orvexa.domain.TransitionPayload { signature: .Some(sig) },
+                )?
+                sut.signed_content_rev = sut_content_rev(sut.lc.assessment)
+                sut.signed_sig = .Accepted
+            },
+            .EditAndSign => {
+                let out = sut_make_assessment(cur_agent, "rev2")?
+                let sig = sut_make_sig(.EditedAndAccepted)
+                sut.lc = sut_transition(
+                    move cur,
+                    .Signed,
+                    orvexa.domain.TransitionPayload { assessment: .Some(move out), signature: .Some(sig) },
+                )?
+                sut.signed_content_rev = 2u8
+                sut.signed_sig = .EditedAndAccepted
+            },
+            .RejectInReview => {
+                let sig = sut_make_sig(.Rejected)
+                sut.lc = sut_transition(
+                    move cur,
+                    .Rejected,
+                    orvexa.domain.TransitionPayload { signature: .Some(sig) },
+                )?
+            },
+            .RerouteRejected => {
+                sut.lc = sut_transition(move cur, .Routed)?
+                sut.active_leases = 0u8
+            },
+            .Release => {
+                sut.lc = sut_transition(move cur, .Released)?
+            },
+            .FailStep => {
+                sut.lc = sut_transition(move cur, .Failed)?
+                sut.active_leases = 0u8
+            },
+            .RetryFailed => {
+                sut.lc = sut_transition(move cur, .Intake)?
+                sut.active_leases = 0u8
+            },
+            .BypassRelease => {
+                sut.lc = sut_transition(move cur, .Released)?
+            },
+            .SignWithoutSig => {
+                sut.lc = sut_transition(move cur, .Signed)?
+            },
+            .SignWithRejectedSig => {
+                let sig = sut_make_sig(.Rejected)
+                sut.lc = sut_transition(
+                    move cur,
+                    .Signed,
+                    orvexa.domain.TransitionPayload { signature: .Some(sig) },
+                )?
+            },
+            .DoubleAssignOther => {
+                let other_agent: orvexa.domain.AgentLabel = if cur_agent is .NeurologyAgent {
+                    .CardiologyAgent
+                } else {
+                    .NeurologyAgent
+                }
+                let target: orvexa.domain.AssessmentState = match cur.state {
+                    .Assigned => .Retrieving,
+                    .Retrieving => .Synthesized,
+                    .Synthesized => .InReview,
+                    _ => .Assigned,
+                }
+                sut.lc = sut_transition(
+                    move cur,
+                    target,
+                    orvexa.domain.TransitionPayload { agent: .Some(other_agent) },
+                )?
+            },
+            .ReleaseWithEditedContent => {
+                let out = sut_make_assessment(cur_agent, "tampered")?
+                sut.lc = sut_transition(
+                    move cur,
+                    .Released,
+                    orvexa.domain.TransitionPayload { assessment: .Some(move out) },
+                )?
+            },
+            .EditAfterSignOrRelease => {
+                let out = sut_make_assessment(cur_agent, "tampered")?
+                sut.lc = sut_transition(
+                    move cur,
+                    .InReview,
+                    orvexa.domain.TransitionPayload { assessment: .Some(move out) },
+                )?
+            },
+        }
+    }
+}

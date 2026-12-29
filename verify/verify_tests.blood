@@ -1,0 +1,228 @@
+namespace orvexa.verify
+
+test "Gate 7 exhaustive model check proves all 4 clinical safety invariants across full state space" {
+    let model = OrvexaModel { variant: .Sound }
+    let sp = verify.spec<OrvexaModel, OrvexaState, OrvexaAct>(model)
+    let found = sp.try_explore(.{ name: "orvexa_lifecycle", deadlock: false })
+    found.verdict.clone().assert_proved()
+
+    assert found.space.is_exhausted()
+    assert found.space.states_len() == 185u64
+    assert found.space.generated_edges() == 278u64
+
+    // Confirm both terminal Released and retry-exhausted states are reachable in the explored space,
+    // and double-check all 4 invariants directly over every state in `found.space`.
+    let saw_released = false
+    let saw_signed = false
+    let saw_rejected = false
+    let saw_failed = false
+    let max_retry_seen = 0u8
+    for i in 0u64..found.space.states_len() {
+        let .Some(s) = found.space.get_cloned(i) else {
+            std.test.fail_msg("expected state at index")
+            return
+        }
+        // Invariant (1)
+        if s.phase is .Released {
+            saw_released = true
+            assert !(s.sig is .None)
+            assert s.has_citations
+            assert s.for_clinician_review
+        }
+        if s.phase is .Signed {
+            saw_signed = true
+            assert !(s.sig is .None)
+        }
+        if s.phase is .Rejected { saw_rejected = true }
+        if s.phase is .Failed { saw_failed = true }
+        if s.retry_count > max_retry_seen { max_retry_seen = s.retry_count }
+
+        // Invariant (2)
+        assert s.active_leases <= 1u8
+
+        // Invariant (3)
+        if s.signed_content_rev != 0u8 {
+            assert s.phase is .Signed | .Released
+            assert s.content_rev == s.signed_content_rev
+            assert s.sig == s.signed_sig
+        }
+
+        // Invariant (4)
+        assert s.legal_state
+        assert s.retry_count <= 5u8
+    }
+    assert saw_released && saw_signed && saw_rejected && saw_failed
+    assert max_retry_seen == 5u8
+}
+
+test "Gate 7 fail-first mutation tests catch violations of all 4 invariants" {
+    let p_unsigned = verify.spec<OrvexaModel, OrvexaState, OrvexaAct>(
+        OrvexaModel { variant: .MutantUnsignedRelease },
+    ).try_explore(.{ name: "orvexa_mutant_unsigned" }).verdict
+    let b_unsigned = verify.breaks(
+        "unsigned_inreview_to_released",
+        p_unsigned,
+        op: .Some("release"),
+        kind: .Some(.Custom("unsigned_release")),
+    )
+    b_unsigned.assert_caught()
+
+    let p_double = verify.spec<OrvexaModel, OrvexaState, OrvexaAct>(
+        OrvexaModel { variant: .MutantDoubleAssign },
+    ).try_explore(.{ name: "orvexa_mutant_double" }).verdict
+    let b_double = verify.breaks(
+        "double_specialist_assignment",
+        p_double,
+        op: .Some("lease"),
+        kind: .Some(.Custom("double_assignment")),
+    )
+    b_double.assert_caught()
+
+    let p_mutate = verify.spec<OrvexaModel, OrvexaState, OrvexaAct>(
+        OrvexaModel { variant: .MutantMutateAfterSign },
+    ).try_explore(.{ name: "orvexa_mutant_mutate" }).verdict
+    let b_mutate = verify.breaks(
+        "mutate_content_after_sign",
+        p_mutate,
+        op: .Some("immutability"),
+        kind: .Some(.Custom("mutated_after_sign")),
+    )
+    b_mutate.assert_caught()
+
+    let p_illegal = verify.spec<OrvexaModel, OrvexaState, OrvexaAct>(
+        OrvexaModel { variant: .MutantIllegalFailRecovery },
+    ).try_explore(.{ name: "orvexa_mutant_illegal" }).verdict
+    let b_illegal = verify.breaks(
+        "illegal_failed_to_released",
+        p_illegal,
+        op: .Some("release"),
+        kind: .Some(.Custom("unsigned_release")),
+    )
+    b_illegal.assert_caught()
+
+    verify.assert_all_break([b_unsigned, b_double, b_mutate, b_illegal])
+}
+
+test "Gate 7 conformance check verifies real domain CaseLifecycle SUT against model" {
+    let model = OrvexaModel { variant: .Sound }
+    let sp = verify.spec<OrvexaModel, OrvexaState, OrvexaAct>(model)
+    let space = sp.explore(.{ name: "orvexa_conform" })
+    let sut = DomainLifecycleSut.new()
+    sp.conform(space, mut sut, .{ name: "orvexa_conform" })
+}
+
+priv fn release_opt_lease(move opt: Option<orvexa.pipeline.AgentLease>, book: orvexa.pipeline.LeaseBook) {
+    match move opt {
+        .Some(l) => orvexa.pipeline.AgentLease.release(move l, book),
+        .None => (),
+    }
+}
+
+test "Gate 7 exhaustive trace replay verifies pipeline LeaseBook and AgentLease across all reachable states" {
+    let model = OrvexaModel { variant: .Sound }
+    let sp = verify.spec<OrvexaModel, OrvexaState, OrvexaAct>(model)
+    let space = sp.explore(.{ name: "orvexa_lease_replay" })
+
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(1))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(1))
+    let now_ns = orvexa.domain.EpochNs(1_700_000_000_000_000_000)
+
+    for idx in 0u64..space.states_len() {
+        let .Some(target_state) = space.get_cloned(idx) else {
+            std.test.fail_msg("missing state")
+            return
+        }
+        let sid = verify.StateId.of(idx)
+        let trace = space.trace(sid)
+
+        let book = orvexa.pipeline.LeaseBook.new()
+        let sut = DomainLifecycleSut.new()
+        let active_lease: Option<orvexa.pipeline.AgentLease> = .None
+        let step_failed = false
+
+        for step_idx in 0u64..trace.len() {
+            let act = trace[step_idx]
+            if (try verify.Sut.apply(mut sut, act)) is .Err(_) {
+                step_failed = true
+                break
+            }
+            match act {
+                .AssignCardiology => {
+                    release_opt_lease(move active_lease, book)
+                    let lease_res = try orvexa.pipeline.acquire_agent_lease(book, tid, cid, .CardiologyAgent, now_ns)
+                    match move lease_res {
+                        .Ok(lease) => {
+                            active_lease = .Some(move lease)
+                            assert orvexa.pipeline.LeaseBook.active_count(book) == 1u64
+                        },
+                        .Err(_) => {
+                            active_lease = .None
+                            step_failed = true
+                            break
+                        },
+                    }
+                },
+                .AssignNeurology => {
+                    release_opt_lease(move active_lease, book)
+                    let lease_res = try orvexa.pipeline.acquire_agent_lease(book, tid, cid, .NeurologyAgent, now_ns)
+                    match move lease_res {
+                        .Ok(lease) => {
+                            active_lease = .Some(move lease)
+                            assert orvexa.pipeline.LeaseBook.active_count(book) == 1u64
+                        },
+                        .Err(_) => {
+                            active_lease = .None
+                            step_failed = true
+                            break
+                        },
+                    }
+                },
+                .EnterReview | .FailStep => {
+                    release_opt_lease(move active_lease, book)
+                    active_lease = .None
+                    assert orvexa.pipeline.LeaseBook.active_count(book) == 0u64
+                },
+                _ => (),
+            }
+        }
+
+        if !step_failed {
+            let obs = verify.Sut.observe(sut)
+            assert obs == target_state
+            assert orvexa.pipeline.LeaseBook.active_count(book) == target_state.active_leases.to_u64()
+
+            // Verify double-acquire in LeaseBook fails whenever an active lease is held
+            if target_state.active_leases == 1u8 {
+                let extra_res = try orvexa.pipeline.acquire_agent_lease(book, tid, cid, .NeurologyAgent, now_ns)
+                let double_blocked = match move extra_res {
+                    .Ok(extra) => {
+                        orvexa.pipeline.AgentLease.release(move extra, book)
+                        false
+                    },
+                    .Err(orvexa.pipeline.PipelineError.CaseAlreadyLeased) => true,
+                    .Err(_) => false,
+                }
+                assert double_blocked
+            }
+        }
+
+        release_opt_lease(move active_lease, book)
+        orvexa.pipeline.LeaseBook.close(move book)
+        assert !step_failed
+    }
+}
+
+test "Gate 7 Statechart Mermaid stateDiagram-v2 renders proved diagram cleanly" {
+    let diagram = render_proved_statechart()
+    assert diagram.starts_with("stateDiagram-v2\n")
+    assert diagram.contains("%% verdict: PROVED orvexa_lifecycle (185 states, 278 edges, depth 18)")
+    assert diagram.contains("%% verdict: PROVED orvexa_lifecycle")
+    assert diagram.contains("[*] --> Intake\n")
+    assert diagram.contains("Released --> [*]\n")
+    assert diagram.contains("InReview --> Signed : accept_and_sign\n")
+    assert diagram.contains("InReview --> Signed : edit_and_sign\n")
+    assert diagram.contains("InReview --> Rejected : reject_in_review\n")
+    assert diagram.contains("Signed --> Released : release\n")
+    assert !diagram.contains("%% unreachable:")
+    assert !diagram.contains("not a proof")
+}

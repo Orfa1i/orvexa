@@ -1,1 +1,10 @@
 namespace orvexa.verify
+
+/// Runs the exhaustive `pkg/verify` exploration of `OrvexaModel` and returns the Mermaid
+/// `stateDiagram-v2` projection of the proved reachable state space.
+pub fn render_proved_statechart() -> str {
+    let model = OrvexaModel { variant: .Sound }
+    let sp = verify.spec<OrvexaModel, OrvexaState, OrvexaAct>(model)
+    let found = sp.try_explore(.{ name: "orvexa_lifecycle", deadlock: false })
+    verify.Spec.render_statechart(model, "orvexa_lifecycle", found)
+}
