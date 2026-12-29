@@ -1,1 +1,340 @@
 namespace orvexa.effects
+
+/// Structured effect-layer error (guaranteed PHI-free).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum EffectError {
+    DbUnavailable,
+    DbQueryFailed,
+    HttpFailed { status: u16 },
+    HttpTransportFailed,
+    EnvMissing,
+    RandFailed,
+    AuditWriteFailed,
+    DomainViolation { err: orvexa.domain.DomainError },
+}
+
+/// Monotonic / wall-clock service for Orvexa pipeline timestamps.
+pub service Clock {
+    fn now_ns() -> orvexa.domain.EpochNs
+}
+
+/// Live clock backed by `std.sys.Clock`.
+pub layer Clock.Live: Clock needs { std.sys.Clock } {
+    fn now_ns() -> orvexa.domain.EpochNs {
+        let raw: u64 = std.sys.Clock.now()
+        if raw == 0u64 {
+            orvexa.domain.EpochNs(1)
+        } else {
+            orvexa.domain.EpochNs(raw)
+        }
+    }
+}
+
+/// Stateless fixed clock layer for deterministic offline tests.
+pub layer Clock.Fixed(ts: orvexa.domain.EpochNs): Clock {
+    fn now_ns() -> orvexa.domain.EpochNs {
+        ts
+    }
+}
+
+/// Test controller for advancing `Clock.Fake`.
+pub service ClockFakeCtrl {
+    fn advance(delta_ns: u64)
+}
+
+priv fn make_clock_mutex(initial: orvexa.domain.EpochNs) -> std.sync.Mutex<u64> {
+    let raw: u64 = initial
+    std.sync.Mutex.new(raw)
+}
+
+/// Mutable deterministic clock layer for offline simulation/testing.
+pub layer Clock.Fake(initial: orvexa.domain.EpochNs): Clock, ClockFakeCtrl {
+    let state: std.sync.Mutex<u64> = make_clock_mutex(initial)
+
+    fn now_ns() -> orvexa.domain.EpochNs {
+        state.with { mut ns =>
+            if ns == 0u64 { orvexa.domain.EpochNs(1) } else { orvexa.domain.EpochNs(ns) }
+        }
+    }
+
+    fn advance(delta_ns: u64) {
+        state.with { mut ns =>
+            ns += delta_ns
+        }
+    }
+}
+
+/// Non-zero opaque identifier / randomness service.
+pub service Rand {
+    fn next_non_zero_id() -> orvexa.domain.NonZeroId fails { EffectError }
+}
+
+/// Live randomness backed by `std.sys.Random`.
+pub layer Rand.Live: Rand needs { std.sys.Random } {
+    fn next_non_zero_id() -> orvexa.domain.NonZeroId fails { EffectError } {
+        let buf: Vec<u8> = try {
+            std.sys.Random.bytes(8u64)?
+        } catch {
+            std.os.Errno { .. } => fail .RandFailed,
+        }
+        if buf.len() < 8u64 {
+            fail .RandFailed
+        }
+        let acc: u64 = 0u64
+        for i in 0u64..8u64 {
+            acc = (acc << 8u64) | buf[i].to_u64()
+        }
+        if acc == 0u64 {
+            orvexa.domain.NonZeroId(1)
+        } else {
+            orvexa.domain.NonZeroId(acc)
+        }
+    }
+}
+
+priv fn make_rand_mutex(start: u64) -> std.sync.Mutex<u64> {
+    let init: u64 = if start == 0u64 { 1u64 } else { start }
+    std.sync.Mutex.new(init)
+}
+
+/// Deterministic counter-based fake randomness for offline tests.
+pub layer Rand.Fake(start: u64): Rand {
+    let state: std.sync.Mutex<u64> = make_rand_mutex(start)
+
+    fn next_non_zero_id() -> orvexa.domain.NonZeroId {
+        state.with { mut cur =>
+            let out: u64 = if cur == 0u64 { 1u64 } else { cur }
+            cur = out + 1u64
+            orvexa.domain.NonZeroId(out)
+        }
+    }
+}
+
+/// Configuration / environment lookup service.
+pub service Env {
+    fn get_redacted(key: str) -> Option<std.Redacted<str>>
+    fn get_or_default(key: str, fallback: str) -> str
+}
+
+/// Live environment backed by `std.sys.Env`.
+pub layer Env.Live: Env needs { std.sys.Env } {
+    fn get_redacted(key: str) -> Option<std.Redacted<str>> {
+        match std.sys.Env.var(key) {
+            .Some(v) => .Some(std.Redacted.new(v)),
+            .None => .None,
+        }
+    }
+
+    fn get_or_default(key: str, fallback: str) -> str {
+        std.sys.Env.var(key) ?? fallback.clone()
+    }
+}
+
+/// In-memory fake environment for offline tests.
+pub layer Env.Fake(move entries: Map<str, str>): Env {
+    let vars: Map<str, str> = move entries
+
+    fn get_redacted(key: str) -> Option<std.Redacted<str>> {
+        match vars.get_view(key) {
+            .Some(v) => .Some(std.Redacted.new(v.to_owned())),
+            .None => .None,
+        }
+    }
+
+    fn get_or_default(key: str, fallback: str) -> str {
+        match vars.get_view(key) {
+            .Some(v) => v.to_owned(),
+            .None => fallback.clone(),
+        }
+    }
+}
+
+/// PHI-free structured log entry (accepts opaque IDs only, never `PhiText`).
+@derive(Eq, Show)
+pub struct LogRecord {
+    pub level: std.log.Level,
+    pub target: str,
+    pub tenant_id: orvexa.domain.TenantId,
+    pub case_id: orvexa.domain.CaseId,
+    pub message: str,
+}
+
+/// Structured PHI-free logging service.
+pub service Log {
+    fn info_event(target: str, tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId, message: str)
+    fn warn_event(target: str, tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId, message: str)
+    fn error_event(target: str, tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId, message: str)
+}
+
+priv fn emit_std_log(
+    level: std.log.Level,
+    target: str,
+    tenant_id: orvexa.domain.TenantId,
+    case_id: orvexa.domain.CaseId,
+    message: str,
+) needs { std.Log } {
+    let tid_u64: u64 = tenant_id.id()
+    let cid_u64: u64 = case_id.id()
+    let fields: [std.log.Field; 2] = [
+        std.log.Field.Uint("tenant_id", tid_u64),
+        std.log.Field.Uint("case_id", cid_u64),
+    ]
+    std.Log.log(level, target, message, fields)
+}
+
+/// Live logging backed by `std.Log`.
+pub layer Log.Live: Log needs { std.Log } {
+    fn info_event(target: str, tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId, message: str) {
+        emit_std_log(.Info, target, tenant_id, case_id, message)
+    }
+
+    fn warn_event(target: str, tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId, message: str) {
+        emit_std_log(.Warn, target, tenant_id, case_id, message)
+    }
+
+    fn error_event(target: str, tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId, message: str) {
+        emit_std_log(.Error, target, tenant_id, case_id, message)
+    }
+}
+
+/// Test inspection controller for `Log.Fake`.
+pub service LogFakeCtrl {
+    fn snapshot() -> Vec<LogRecord>
+    fn count() -> u64
+}
+
+priv fn make_log_mutex() -> std.sync.Mutex<Vec<LogRecord>> {
+    std.sync.Mutex.new([])
+}
+
+/// In-memory log sink for offline verification and PHI-absence assertions.
+pub layer Log.Fake: Log, LogFakeCtrl {
+    let state: std.sync.Mutex<Vec<LogRecord>> = make_log_mutex()
+
+    fn info_event(target: str, tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId, message: str) {
+        state.with { mut xs =>
+            xs.push(LogRecord { level: .Info, target: target.clone(), tenant_id, case_id, message: message.clone() })
+        }
+    }
+
+    fn warn_event(target: str, tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId, message: str) {
+        state.with { mut xs =>
+            xs.push(LogRecord { level: .Warn, target: target.clone(), tenant_id, case_id, message: message.clone() })
+        }
+    }
+
+    fn error_event(target: str, tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId, message: str) {
+        state.with { mut xs =>
+            xs.push(LogRecord { level: .Error, target: target.clone(), tenant_id, case_id, message: message.clone() })
+        }
+    }
+
+    fn snapshot() -> Vec<LogRecord> {
+        state.with { mut xs => xs.clone() }
+    }
+
+    fn count() -> u64 {
+        state.with { mut xs => xs.len() }
+    }
+}
+
+/// Minimal Phase 3 end-to-end stub pipeline proving zero-network, zero-Postgres execution
+/// across all seven `orvexa.effects` services (`Db`, `Clock`, `HttpCall`, `Env`, `Log`, `Rand`, `AuditSink`).
+pub fn run_stub_case_pipeline(
+    case_in: orvexa.domain.PatientCase,
+    clinician_sig: orvexa.domain.SignatureRecord,
+) -> orvexa.domain.CaseLifecycle needs { Db, Clock, HttpCall, Env, Log, Rand, AuditSink } fails { EffectError } {
+    let tid = case_in.tenant_id
+    let cid = case_in.case_id
+    let model_url = Env.get_or_default("ORVEXA_MODEL_URL", "http://127.0.0.1:9000/v1/assess")
+
+    let ts0 = Clock.now_ns()
+    let lc0 = orvexa.domain.CaseLifecycle.new(cid, tid)
+    let lc_saved0 = Db.save_case_state(move lc0)?
+    Log.info_event("orvexa.pipeline", tid, cid, "case_intaken")
+    AuditSink.append(orvexa.domain.AuditEvent {
+        tenant_id: tid,
+        case_id: cid,
+        timestamp_ns: ts0,
+        kind: .CaseIntaken,
+        prev_hash: orvexa.domain.HashDigest.genesis(),
+        entry_hash: orvexa.domain.HashDigest.genesis(),
+    })?
+
+    let lc1 = try {
+        lc_saved0.transition(.Routed)?
+    } catch {
+        err => fail .DomainViolation { err },
+    }
+    let lc2 = try {
+        lc1.transition(.Assigned, agent: .Some(.CardiologyAgent))?
+    } catch {
+        err => fail .DomainViolation { err },
+    }
+    let lc3 = try {
+        lc2.transition(.Retrieving)?
+    } catch {
+        err => fail .DomainViolation { err },
+    }
+
+    let _resp = HttpCall.send(HttpRequestSpec {
+        method: .Post,
+        url: model_url,
+        body: "{\"task\":\"stub\"}",
+    })?
+
+    let _trace_id = Rand.next_non_zero_id()?
+    let .Some(cit_id) = orvexa.domain.ExternalRefId.check("PMID:38910214") else {
+        fail .HttpTransportFailed
+    }
+    let .Some(summary) = orvexa.domain.PhiText.from_redacted(std.Redacted.new("For clinician review: stub cardiology workup")) else {
+        fail .HttpTransportFailed
+    }
+    let stub_out = orvexa.domain.AssessmentOutput {
+        case_id: cid,
+        tenant_id: tid,
+        specialty: .Cardiology,
+        agent_label: .CardiologyAgent,
+        confidence: .High,
+        source_mask: orvexa.domain.SOURCE_MASK_ALL,
+        citations: [orvexa.domain.Citation { source: .PubMed, external_id: cit_id }],
+        summary,
+        for_clinician_review: true,
+    }
+
+    let lc4 = try {
+        lc3.transition(.Synthesized, assessment: .Some(move stub_out))?
+    } catch {
+        err => fail .DomainViolation { err },
+    }
+    let lc5 = try {
+        lc4.transition(.InReview)?
+    } catch {
+        err => fail .DomainViolation { err },
+    }
+    let lc6 = try {
+        lc5.transition(.Signed, signature: .Some(clinician_sig))?
+    } catch {
+        err => fail .DomainViolation { err },
+    }
+    let lc7 = try {
+        lc6.transition(.Released)?
+    } catch {
+        err => fail .DomainViolation { err },
+    }
+
+    let final_lc = Db.save_case_state(move lc7)?
+    let ts1 = Clock.now_ns()
+    Log.info_event("orvexa.pipeline", tid, cid, "assessment_released")
+    AuditSink.append(orvexa.domain.AuditEvent {
+        tenant_id: tid,
+        case_id: cid,
+        clinician_id: .Some(clinician_sig.clinician_id),
+        timestamp_ns: ts1,
+        kind: .AssessmentReleased,
+        prev_hash: orvexa.domain.HashDigest.genesis(),
+        entry_hash: orvexa.domain.HashDigest.genesis(),
+    })?
+
+    final_lc
+}

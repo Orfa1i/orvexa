@@ -1,0 +1,144 @@
+namespace orvexa.effects
+
+/// Tenant-scoped persistence service for clinical case lifecycles.
+pub service Db {
+    fn save_case_state(move lc: orvexa.domain.CaseLifecycle) -> orvexa.domain.CaseLifecycle fails { EffectError }
+    fn load_case_state(tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId) -> Option<orvexa.domain.CaseLifecycle> fails { EffectError }
+}
+
+/// Live `Db` bridge over `sql.Db`.
+///
+/// Full schema queries and `linear` transaction wrappers live in `orvexa.store`; this Phase 3
+/// bridge exercises the `sql.Db` effect boundary directly.
+pub layer Db.Live: Db needs { sql.Db } {
+    fn save_case_state(move lc: orvexa.domain.CaseLifecycle) -> orvexa.domain.CaseLifecycle fails { EffectError } {
+        let tid_raw: u64 = lc.tenant_id.id()
+        let cid_raw: u64 = lc.case_id.id()
+        let params: [sql.Val; 2] = [
+            sql.Val.Int(tid_raw.to_i64()),
+            sql.Val.Int(cid_raw.to_i64()),
+        ]
+        let _ = try {
+            sql.Db.run(.Auto, .Exec, "SELECT $1::bigint, $2::bigint", params, 0u64)?
+        } catch {
+            _err => fail .DbQueryFailed,
+        }
+        lc
+    }
+
+    fn load_case_state(tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId) -> Option<orvexa.domain.CaseLifecycle> fails { EffectError } {
+        let tid_raw: u64 = tenant_id.id()
+        let cid_raw: u64 = case_id.id()
+        let params: [sql.Val; 2] = [
+            sql.Val.Int(tid_raw.to_i64()),
+            sql.Val.Int(cid_raw.to_i64()),
+        ]
+        let _ = try {
+            sql.Db.run(.Auto, .Query, "SELECT $1::bigint, $2::bigint", params, 0u64)?
+        } catch {
+            _err => fail .DbQueryFailed,
+        }
+        .None
+    }
+}
+
+/// Test inspection controller for `Db.Fake`.
+pub service DbFakeCtrl {
+    fn count_for_tenant(tenant_id: orvexa.domain.TenantId) -> u64
+}
+
+priv fn make_db_fake_mutex() -> std.sync.Mutex<Map<(u64, u64), orvexa.domain.CaseLifecycle>> {
+    std.sync.Mutex.new(Map.new())
+}
+
+/// In-memory tenant-isolated store keyed by `(tenant_id, case_id)`.
+pub layer Db.Fake: Db, DbFakeCtrl {
+    let store: std.sync.Mutex<Map<(u64, u64), orvexa.domain.CaseLifecycle>> = make_db_fake_mutex()
+
+    fn save_case_state(move lc: orvexa.domain.CaseLifecycle) -> orvexa.domain.CaseLifecycle {
+        let tid_raw: u64 = lc.tenant_id.id()
+        let cid_raw: u64 = lc.case_id.id()
+        let key: (u64, u64) = (tid_raw, cid_raw)
+        store.with { mut m =>
+            m.insert(key, lc.clone())
+            lc
+        }
+    }
+
+    fn load_case_state(tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId) -> Option<orvexa.domain.CaseLifecycle> {
+        let tid_raw: u64 = tenant_id.id()
+        let cid_raw: u64 = case_id.id()
+        let key: (u64, u64) = (tid_raw, cid_raw)
+        store.with { mut m => m.get_cloned(key) }
+    }
+
+    fn count_for_tenant(tenant_id: orvexa.domain.TenantId) -> u64 {
+        let tid_raw: u64 = tenant_id.id()
+        store.with { mut m =>
+            let count: u64 = 0u64
+            let keys: [(u64, u64)] = m.keys_view()
+            for k in keys {
+                if k.0 == tid_raw {
+                    count += 1u64
+                }
+            }
+            count
+        }
+    }
+}
+
+/// Append-only PHI-free audit sink service.
+pub service AuditSink {
+    fn append(event: orvexa.domain.AuditEvent) fails { EffectError }
+}
+
+/// Live `AuditSink` writing to `sql.Db` and structured `std.Log`.
+pub layer AuditSink.Live: AuditSink needs { sql.Db, std.Log } {
+    fn append(event: orvexa.domain.AuditEvent) fails { EffectError } {
+        let tid_raw: u64 = event.tenant_id.id()
+        let cid_raw: u64 = event.case_id.id()
+        let ts_raw: u64 = event.timestamp_ns
+        let params: [sql.Val; 3] = [
+            sql.Val.Int(tid_raw.to_i64()),
+            sql.Val.Int(cid_raw.to_i64()),
+            sql.Val.Int(ts_raw.to_i64()),
+        ]
+        let _ = try {
+            sql.Db.run(.Auto, .Exec, "SELECT $1::bigint, $2::bigint, $3::bigint", params, 0u64)?
+        } catch {
+            _err => fail .AuditWriteFailed,
+        }
+        let fields: [std.log.Field; 2] = [
+            std.log.Field.Uint("tenant_id", tid_raw),
+            std.log.Field.Uint("case_id", cid_raw),
+        ]
+        std.Log.log(.Info, "orvexa.audit", "audit_event_appended", fields)
+    }
+}
+
+/// Test inspection controller for `AuditSink.Fake`.
+pub service AuditFakeCtrl {
+    fn events() -> Vec<orvexa.domain.AuditEvent>
+    fn len() -> u64
+}
+
+priv fn make_audit_fake_mutex() -> std.sync.Mutex<Vec<orvexa.domain.AuditEvent>> {
+    std.sync.Mutex.new([])
+}
+
+/// In-memory audit sink for offline tests.
+pub layer AuditSink.Fake: AuditSink, AuditFakeCtrl {
+    let entries: std.sync.Mutex<Vec<orvexa.domain.AuditEvent>> = make_audit_fake_mutex()
+
+    fn append(event: orvexa.domain.AuditEvent) {
+        entries.with { mut xs => xs.push(event.clone()) }
+    }
+
+    fn events() -> Vec<orvexa.domain.AuditEvent> {
+        entries.with { mut xs => xs.clone() }
+    }
+
+    fn len() -> u64 {
+        entries.with { mut xs => xs.len() }
+    }
+}

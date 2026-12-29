@@ -1,0 +1,82 @@
+namespace orvexa.effects
+
+/// Outbound HTTP request descriptor used across knowledge and model endpoints.
+@derive(Eq, Show)
+pub struct HttpRequestSpec {
+    pub method: http.Method,
+    pub url: str,
+    pub body: str = "",
+}
+
+/// Outbound HTTP response returned by `HttpCall`.
+@derive(Eq, Show)
+pub struct HttpResponseSpec {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Outbound HTTP effect service (wraps `http.Call` so tests run offline).
+pub service HttpCall {
+    fn send(req: HttpRequestSpec) -> HttpResponseSpec fails { EffectError }
+}
+
+/// Live `HttpCall` layer bridging directly to `http.Call`.
+///
+/// Works seamlessly over `http.Call.FromClient`, `http.Call.Loopback`, or `http.Client.Stub`.
+pub layer HttpCall.Live: HttpCall needs { http.Call } {
+    fn send(req: HttpRequestSpec) -> HttpResponseSpec fails { EffectError } {
+        let client_req: http.ClientRequest = if req.body.is_empty() {
+            http.ClientRequest.new(req.method, req.url)
+        } else {
+            http.ClientRequest.new(req.method, req.url).with_json_body(req.body)
+        }
+        let resp: http.ClientResponse = try {
+            http.Call.execute(client_req)?
+        } catch {
+            http.ClientError.Response { status, .. } => fail .HttpFailed { status },
+            http.ClientError.Request { .. } => fail .HttpTransportFailed,
+        }
+        let body_str: str = try {
+            resp.text()?
+        } catch {
+            _err => fail .HttpTransportFailed,
+        }
+        HttpResponseSpec {
+            status: resp.status,
+            body: body_str,
+        }
+    }
+}
+
+/// Test inspection controller for `HttpCall.Fake`.
+pub service HttpFakeCtrl {
+    fn calls_count() -> u64
+}
+
+priv struct HttpFakeState {
+    priv routes: Map<str, HttpResponseSpec>,
+    priv calls: u64 = 0u64,
+}
+
+priv fn make_http_fake_mutex(move routes: Map<str, HttpResponseSpec>) -> std.sync.Mutex<HttpFakeState> {
+    std.sync.Mutex.new(HttpFakeState { routes })
+}
+
+/// Pure in-memory `HttpCall` fake keyed by URL for offline unit tests.
+pub layer HttpCall.Fake(move routes: Map<str, HttpResponseSpec>): HttpCall, HttpFakeCtrl {
+    let state: std.sync.Mutex<HttpFakeState> = make_http_fake_mutex(move routes)
+
+    fn send(req: HttpRequestSpec) -> HttpResponseSpec fails { EffectError } {
+        state.with { mut st =>
+            st.calls += 1u64
+            match st.routes.get_view(req.url) {
+                .Some(r) => Result<HttpResponseSpec, EffectError>.Ok(r.to_owned()),
+                .None => Result<HttpResponseSpec, EffectError>.Err(EffectError.HttpFailed { status: 404u16 }),
+            }
+        }?
+    }
+
+    fn calls_count() -> u64 {
+        state.with { mut st => st.calls }
+    }
+}

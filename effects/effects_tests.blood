@@ -1,0 +1,96 @@
+namespace orvexa.effects
+
+priv fn make_test_case(tid: orvexa.domain.TenantId, cid: orvexa.domain.CaseId) -> orvexa.domain.PatientCase needs { std.test.Asserts } {
+    let vitals = orvexa.domain.Vitals {
+        heart_rate: orvexa.domain.HeartRateBpm(88),
+        systolic_bp: orvexa.domain.SystolicMmHg(132),
+        diastolic_bp: orvexa.domain.DiastolicMmHg(82),
+        spo2: orvexa.domain.SpO2Pct(98),
+        resp_rate: orvexa.domain.RespRateBpm(18),
+        temp_tenths_c: orvexa.domain.TempTenthsC(371),
+    }
+    let .Some(complaint) = orvexa.domain.PhiText.from_redacted(std.Redacted.new("SENTINEL_PHI_COMPLAINT_XYZ")) else {
+        std.test.fail_msg("complaint")
+        return make_test_case(tid, cid)
+    }
+    let .Some(notes) = orvexa.domain.PhiText.from_redacted(std.Redacted.new("SENTINEL_PHI_NOTE_ABC")) else {
+        std.test.fail_msg("notes")
+        return make_test_case(tid, cid)
+    }
+    orvexa.domain.PatientCase {
+        case_id: cid,
+        tenant_id: tid,
+        patient_id: orvexa.domain.PatientOpaqueId.new(orvexa.domain.NonZeroId(5001)),
+        age_months: orvexa.domain.AgeMonths(540),
+        vitals,
+        chief_complaint: complaint,
+        clinical_notes: notes,
+    }
+}
+
+test "end-to-end case in stub assessment out runs completely offline with fakes" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(10))
+    let other_tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(20))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(700))
+
+    let env_map: Map<str, str> = Map.new()
+    env_map.insert("ORVEXA_MODEL_URL", "http://127.0.0.1:9000/v1/assess")
+
+    let http_routes: Map<str, HttpResponseSpec> = Map.new()
+    http_routes.insert("http://127.0.0.1:9000/v1/assess", HttpResponseSpec { status: 200u16, body: "{\"ok\":true}" })
+
+    let sig = orvexa.domain.SignatureRecord {
+        signature_id: orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(301)),
+        clinician_id: orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(42)),
+        signed_at_ns: orvexa.domain.EpochNs(1_700_000_000_000_000_500),
+        decision: .Accepted,
+    }
+
+    provide {
+        Clock.Fake(orvexa.domain.EpochNs(1_700_000_000_000_000_000)),
+        Rand.Fake(100u64),
+        Env.Fake(move env_map),
+        Log.Fake,
+        HttpCall.Fake(move http_routes),
+        Db.Fake,
+        AuditSink.Fake,
+    } {
+        let case_in = make_test_case(tid, cid)
+        ClockFakeCtrl.advance(250u64)
+        let released = run_stub_case_pipeline(case_in, sig)?
+
+        assert released.state == .Released
+        assert released.assigned_agent == .Some(.CardiologyAgent)
+        assert released.signature.is_some()
+        assert DbFakeCtrl.count_for_tenant(tid) == 1u64
+        assert DbFakeCtrl.count_for_tenant(other_tid) == 0u64
+        assert HttpFakeCtrl.calls_count() == 1u64
+        assert AuditFakeCtrl.len() == 2u64
+        assert LogFakeCtrl.count() == 2u64
+
+        // Verify zero PHI leaked into logs
+        let logs = LogFakeCtrl.snapshot()
+        for entry in logs {
+            assert !entry.message.contains("SENTINEL_PHI")
+            assert !entry.target.contains("SENTINEL_PHI")
+        }
+    }
+}
+
+test "HttpCall.Live bridges http.Call offline via http.Client.Stub and Call.FromClient" {
+    let stub_cfg = http.ClientStubConfig.empty().with_route(
+        http.StubRoute.text(.Get, .Exact { path: "/health" }, 200u16, "{\"status\":\"ok\"}")
+    )
+    provide {
+        http.Client.Stub(move stub_cfg),
+        http.Call.FromClient,
+        HttpCall.Live,
+    } {
+        let resp = HttpCall.send(HttpRequestSpec {
+            method: .Get,
+            url: "http://127.0.0.1:8080/health",
+        })?
+        assert resp.status == 200u16
+        assert resp.body == "{\"status\":\"ok\"}"
+    }
+}
