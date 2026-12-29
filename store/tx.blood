@@ -1,0 +1,944 @@
+namespace orvexa.store
+
+/// Linear database transaction handle bound to a single `TenantScope`.
+///
+/// Must be consumed exactly once via `DbTx.commit(move tx)` or `DbTx.rollback(move tx)`.
+/// Dropping an active `DbTx` on any path (including `?` early exits) is a compile-time error
+/// (`linear_not_consumed`).
+pub linear struct DbTx {
+    priv tx_id: u64,
+    priv tenant_id: orvexa.domain.TenantId,
+}
+
+/// Returns the `TenantId` bound to this transaction.
+pub fn DbTx.tenant_id(tx: DbTx) -> orvexa.domain.TenantId {
+    tx.tenant_id
+}
+
+/// Multi-tenant storage service implemented by `Store.Pg` (Postgres via `sql.Db`)
+/// and `Store.Memory` (deterministic offline in-memory store).
+pub service Store {
+    fn dialect() -> sql.Dialect
+    fn tx_begin(scope: TenantScope, mode: sql.TxMode) -> u64 fails { StoreError }
+    fn tx_commit(tx_id: u64, tenant_id: orvexa.domain.TenantId) fails { StoreError }
+    fn tx_rollback(tx_id: u64, tenant_id: orvexa.domain.TenantId) fails { StoreError }
+    fn save_case_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        case_in: orvexa.domain.PatientCase,
+        lc: orvexa.domain.CaseLifecycle,
+        idempotency_key: Option<str>,
+        now_ns: orvexa.domain.EpochNs,
+    ) -> orvexa.domain.CaseLifecycle fails { StoreError }
+    fn save_lifecycle_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        lc: orvexa.domain.CaseLifecycle,
+        now_ns: orvexa.domain.EpochNs,
+    ) -> orvexa.domain.CaseLifecycle fails { StoreError }
+    fn load_case_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        case_id: orvexa.domain.CaseId,
+    ) -> Option<StoredCase> fails { StoreError }
+    fn load_by_idempotency_key_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        idempotency_key: str,
+    ) -> Option<StoredCase> fails { StoreError }
+    fn list_cases_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        limit: orvexa.domain.PageSize,
+    ) -> Vec<orvexa.domain.CaseLifecycle> fails { StoreError }
+    fn exec_scoped_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        q: ScopedQuery,
+    ) -> i64 fails { StoreError }
+}
+
+/// Opens a linear transaction scoped strictly to `scope`.
+pub fn begin_tx(scope: TenantScope, mode: sql.TxMode = .Immediate) -> DbTx needs { Store } fails { StoreError } {
+    let id = Store.tx_begin(scope, mode)?
+    DbTx { tx_id: id, tenant_id: scope.tenant_id() }
+}
+
+/// Commits and consumes `tx`.
+pub fn DbTx.commit(move tx: DbTx) needs { Store } fails { StoreError } {
+    let DbTx { tx_id, tenant_id } = move tx
+    Store.tx_commit(tx_id, tenant_id)?
+}
+
+/// Rolls back and consumes `tx`.
+pub fn DbTx.rollback(move tx: DbTx) needs { Store } fails { StoreError } {
+    let DbTx { tx_id, tenant_id } = move tx
+    Store.tx_rollback(tx_id, tenant_id)?
+}
+
+/// Best-effort rollback helper consuming `tx` (for cleanup / `errdefer` paths).
+pub fn DbTx.rollback_quiet(move tx: DbTx) needs { Store } {
+    let DbTx { tx_id, tenant_id } = move tx
+    let _ = (try Store.tx_rollback(tx_id, tenant_id)).ok()
+}
+
+priv fn check_tx_scope(tx: DbTx, scope: TenantScope) fails { StoreError } {
+    if tx.tenant_id != scope.tenant_id() {
+        fail .TenantMismatch
+    }
+}
+
+/// Saves or updates a `PatientCase` + `CaseLifecycle` inside `tx`.
+pub fn DbTx.save_case(
+    mut tx: DbTx,
+    scope: TenantScope,
+    case_in: orvexa.domain.PatientCase,
+    lc: orvexa.domain.CaseLifecycle,
+    idempotency_key: Option<str>,
+    now_ns: orvexa.domain.EpochNs,
+) -> orvexa.domain.CaseLifecycle needs { Store } fails { StoreError } {
+    check_tx_scope(tx, scope)?
+    Store.save_case_tx(tx.tx_id, scope, case_in, lc, idempotency_key, now_ns)?
+}
+
+/// Saves or updates a `CaseLifecycle` inside `tx`.
+pub fn DbTx.save_lifecycle(
+    mut tx: DbTx,
+    scope: TenantScope,
+    lc: orvexa.domain.CaseLifecycle,
+    now_ns: orvexa.domain.EpochNs,
+) -> orvexa.domain.CaseLifecycle needs { Store } fails { StoreError } {
+    check_tx_scope(tx, scope)?
+    Store.save_lifecycle_tx(tx.tx_id, scope, lc, now_ns)?
+}
+
+/// Loads a `StoredCase` inside `tx`, scoped to `scope`.
+pub fn DbTx.load_case(
+    tx: DbTx,
+    scope: TenantScope,
+    case_id: orvexa.domain.CaseId,
+) -> Option<StoredCase> needs { Store } fails { StoreError } {
+    check_tx_scope(tx, scope)?
+    Store.load_case_tx(tx.tx_id, scope, case_id)?
+}
+
+/// Looks up a case by `(scope.tenant_id, idempotency_key)` inside `tx`.
+pub fn DbTx.load_by_idempotency_key(
+    tx: DbTx,
+    scope: TenantScope,
+    idempotency_key: str,
+) -> Option<StoredCase> needs { Store } fails { StoreError } {
+    check_tx_scope(tx, scope)?
+    Store.load_by_idempotency_key_tx(tx.tx_id, scope, idempotency_key)?
+}
+
+/// Lists cases belonging exclusively to `scope` inside `tx`.
+pub fn DbTx.list_cases(
+    tx: DbTx,
+    scope: TenantScope,
+    limit: orvexa.domain.PageSize,
+) -> Vec<orvexa.domain.CaseLifecycle> needs { Store } fails { StoreError } {
+    check_tx_scope(tx, scope)?
+    Store.list_cases_tx(tx.tx_id, scope, limit)?
+}
+
+/// Executes a pre-built `ScopedQuery` inside `tx`, verifying `tx`, `scope`, and `q` share `tenant_id`.
+pub fn DbTx.exec_scoped(
+    mut tx: DbTx,
+    scope: TenantScope,
+    q: ScopedQuery,
+) -> i64 needs { Store } fails { StoreError } {
+    check_tx_scope(tx, scope)?
+    if q.tenant_id() != scope.tenant_id() {
+        fail .TenantMismatch
+    }
+    Store.exec_scoped_tx(tx.tx_id, scope, q)?
+}
+
+/// Convenience helper: saves a case inside a single linear `DbTx`, committing on success
+/// or rolling back on failure.
+pub fn save_case_once(
+    scope: TenantScope,
+    case_in: orvexa.domain.PatientCase,
+    lc: orvexa.domain.CaseLifecycle,
+    idempotency_key: Option<str>,
+    now_ns: orvexa.domain.EpochNs,
+) -> orvexa.domain.CaseLifecycle needs { Store } fails { StoreError } {
+    let tx = begin_tx(scope, .Immediate)?
+    let res = try {
+        tx.save_case(scope, case_in, lc, idempotency_key, now_ns)?
+    } catch {
+        err => {
+            DbTx.rollback_quiet(move tx)
+            fail err
+        },
+    }
+    DbTx.commit(move tx)?
+    res
+}
+
+/// Convenience helper: loads a case inside a read-only linear `DbTx`.
+pub fn load_case_once(
+    scope: TenantScope,
+    case_id: orvexa.domain.CaseId,
+) -> Option<StoredCase> needs { Store } fails { StoreError } {
+    let tx = begin_tx(scope, .ReadOnly)?
+    let res = try {
+        tx.load_case(scope, case_id)?
+    } catch {
+        err => {
+            DbTx.rollback_quiet(move tx)
+            fail err
+        },
+    }
+    DbTx.commit(move tx)?
+    res
+}
+
+/// Convenience helper: lists cases for `scope` inside a read-only linear `DbTx`.
+pub fn list_cases_once(
+    scope: TenantScope,
+    limit: orvexa.domain.PageSize,
+) -> Vec<orvexa.domain.CaseLifecycle> needs { Store } fails { StoreError } {
+    let tx = begin_tx(scope, .ReadOnly)?
+    let res = try {
+        tx.list_cases(scope, limit)?
+    } catch {
+        err => {
+            DbTx.rollback_quiet(move tx)
+            fail err
+        },
+    }
+    DbTx.commit(move tx)?
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Postgres (`sql.Db`) Store Layer
+// ---------------------------------------------------------------------------
+
+priv fn run_scoped_exec(
+    tx_id: u64,
+    scope: TenantScope,
+    q: ScopedQuery,
+) -> i64 needs { sql.Db } fails { StoreError } {
+    if q.tenant_id() != scope.tenant_id() {
+        fail .TenantMismatch
+    }
+    let (sql_str, params) = q.render(.Postgres)?
+    let out = try {
+        sql.Db.run(.In(tx_id), .Exec, sql_str, params.view_of(), 0u64)?
+    } catch {
+        _err => fail .BackendFailed,
+    }
+    match out {
+        .Exec { changes } => changes,
+        .Rows { .. } => fail .DecodeFailed,
+    }
+}
+
+priv fn run_scoped_rows(
+    tx_id: u64,
+    scope: TenantScope,
+    q: ScopedQuery,
+) -> sql.Rows needs { sql.Db } fails { StoreError } {
+    if q.tenant_id() != scope.tenant_id() {
+        fail .TenantMismatch
+    }
+    let (sql_str, params) = q.render(.Postgres)?
+    let out = try {
+        sql.Db.run(.In(tx_id), .Query, sql_str, params.view_of(), 0u64)?
+    } catch {
+        _err => fail .BackendFailed,
+    }
+    match out {
+        .Rows { rows } => move rows,
+        .Exec { .. } => fail .DecodeFailed,
+    }
+}
+
+priv fn decode_non_zero_i64(v: sql.Val) -> orvexa.domain.NonZeroId fails { StoreError } {
+    let .Some(n) = v.as_i64() else { fail .DecodeFailed }
+    if n <= 0i64 { fail .DecodeFailed }
+    let .Some(nz) = orvexa.domain.NonZeroId.check(n.to_u64()) else { fail .DecodeFailed }
+    nz
+}
+
+priv fn decode_epoch_ns(v: sql.Val) -> orvexa.domain.EpochNs fails { StoreError } {
+    let .Some(n) = v.as_i64() else { fail .DecodeFailed }
+    if n <= 0i64 { fail .DecodeFailed }
+    let .Some(ep) = orvexa.domain.EpochNs.check(n.to_u64()) else { fail .DecodeFailed }
+    ep
+}
+
+priv fn decode_state(s: view str) -> orvexa.domain.AssessmentState fails { StoreError } {
+    if s == "Intake" { return .Intake }
+    if s == "Routed" { return .Routed }
+    if s == "Assigned" { return .Assigned }
+    if s == "Retrieving" { return .Retrieving }
+    if s == "Synthesized" { return .Synthesized }
+    if s == "InReview" { return .InReview }
+    if s == "Rejected" { return .Rejected }
+    if s == "Signed" { return .Signed }
+    if s == "Released" { return .Released }
+    if s == "Failed" { return .Failed }
+    fail .DecodeFailed
+}
+
+priv fn decode_agent(s: view str) -> orvexa.domain.AgentLabel fails { StoreError } {
+    if s == "InternalMedicineAgent" { return .InternalMedicineAgent }
+    if s == "CardiologyAgent" { return .CardiologyAgent }
+    if s == "NeurologyAgent" { return .NeurologyAgent }
+    if s == "PaediatricsAgent" { return .PaediatricsAgent }
+    if s == "EmergencyMedicineAgent" { return .EmergencyMedicineAgent }
+    fail .DecodeFailed
+}
+
+priv fn decode_phi_bytes(v: sql.Val) -> orvexa.domain.PhiText fails { StoreError } {
+    let .Some(bs) = v.as_bytes() else { fail .DecodeFailed }
+    let txt: str = try {
+        std.text.from_utf8_slice(bs)?
+    } catch {
+        _err => fail .DecodeFailed,
+    }
+    let .Some(phi) = orvexa.domain.PhiText.from_redacted(std.Redacted.new(txt)) else {
+        fail .DecodeFailed
+    }
+    phi
+}
+
+priv fn decode_stored_case_row(scope: TenantScope, r: sql.Record) -> StoredCase fails { StoreError } {
+    if r.vals.len() < 19u64 {
+        fail .DecodeFailed
+    }
+    let tid = orvexa.domain.TenantId.new(decode_non_zero_i64(r.vals[0])?)
+    if tid != scope.tenant_id() {
+        fail .TenantMismatch
+    }
+    let cid = orvexa.domain.CaseId.new(decode_non_zero_i64(r.vals[1])?)
+    let pid = orvexa.domain.PatientOpaqueId.new(decode_non_zero_i64(r.vals[2])?)
+
+    let .Some(age_i) = r.vals[3].as_i64() else { fail .DecodeFailed }
+    let .Some(hr_i) = r.vals[4].as_i64() else { fail .DecodeFailed }
+    let .Some(sys_i) = r.vals[5].as_i64() else { fail .DecodeFailed }
+    let .Some(dia_i) = r.vals[6].as_i64() else { fail .DecodeFailed }
+    let .Some(spo2_i) = r.vals[7].as_i64() else { fail .DecodeFailed }
+    let .Some(resp_i) = r.vals[8].as_i64() else { fail .DecodeFailed }
+    let .Some(temp_i) = r.vals[9].as_i64() else { fail .DecodeFailed }
+
+    let .Some(age) = orvexa.domain.AgeMonths.check(age_i.to_u16()) else { fail .DecodeFailed }
+    let .Some(hr) = orvexa.domain.HeartRateBpm.check(hr_i.to_u16()) else { fail .DecodeFailed }
+    let .Some(sys) = orvexa.domain.SystolicMmHg.check(sys_i.to_u16()) else { fail .DecodeFailed }
+    let .Some(dia) = orvexa.domain.DiastolicMmHg.check(dia_i.to_u16()) else { fail .DecodeFailed }
+    let .Some(spo2) = orvexa.domain.SpO2Pct.check(spo2_i.to_u8()) else { fail .DecodeFailed }
+    let .Some(resp) = orvexa.domain.RespRateBpm.check(resp_i.to_u8()) else { fail .DecodeFailed }
+    let .Some(temp) = orvexa.domain.TempTenthsC.check(temp_i.to_u16()) else { fail .DecodeFailed }
+
+    let complaint = decode_phi_bytes(r.vals[10])?
+    let notes = decode_phi_bytes(r.vals[11])?
+
+    let suspected_icd10: Option<orvexa.domain.Icd10Code> = if r.vals[12].is_null() {
+        .None
+    } else {
+        let .Some(s) = r.vals[12].as_str() else { fail .DecodeFailed }
+        let .Some(code) = orvexa.domain.Icd10Code.check(s.to_owned()) else { fail .DecodeFailed }
+        .Some(code)
+    }
+
+    let .Some(state_s) = r.vals[13].as_str() else { fail .DecodeFailed }
+    let state = decode_state(state_s)?
+
+    let assigned_agent: Option<orvexa.domain.AgentLabel> = if r.vals[14].is_null() {
+        .None
+    } else {
+        let .Some(as_s) = r.vals[14].as_str() else { fail .DecodeFailed }
+        .Some(decode_agent(as_s)?)
+    }
+
+    let .Some(retry_i) = r.vals[15].as_i64() else { fail .DecodeFailed }
+    let .Some(retry_count) = orvexa.domain.RetryCount.check(retry_i.to_u8()) else { fail .DecodeFailed }
+
+    let idempotency_key: Option<str> = if r.vals[16].is_null() {
+        .None
+    } else {
+        let .Some(ks) = r.vals[16].as_str() else { fail .DecodeFailed }
+        .Some(ks.to_owned())
+    }
+
+    let created_at_ns = decode_epoch_ns(r.vals[17])?
+    let updated_at_ns = decode_epoch_ns(r.vals[18])?
+
+    let pcase = orvexa.domain.PatientCase {
+        case_id: cid,
+        tenant_id: tid,
+        patient_id: pid,
+        age_months: age,
+        vitals: orvexa.domain.Vitals {
+            heart_rate: hr,
+            systolic_bp: sys,
+            diastolic_bp: dia,
+            spo2,
+            resp_rate: resp,
+            temp_tenths_c: temp,
+        },
+        chief_complaint: complaint,
+        clinical_notes: notes,
+        suspected_icd10,
+    }
+    let lc = orvexa.domain.CaseLifecycle {
+        case_id: cid,
+        tenant_id: tid,
+        state,
+        assigned_agent,
+        retry_count,
+    }
+    StoredCase {
+        patient_case: .Some(pcase),
+        lifecycle: lc,
+        idempotency_key,
+        created_at_ns,
+        updated_at_ns,
+    }
+}
+
+priv fn decode_list_row(scope: TenantScope, r: sql.Record) -> orvexa.domain.CaseLifecycle fails { StoreError } {
+    if r.vals.len() < 5u64 {
+        fail .DecodeFailed
+    }
+    let tid = orvexa.domain.TenantId.new(decode_non_zero_i64(r.vals[0])?)
+    if tid != scope.tenant_id() {
+        fail .TenantMismatch
+    }
+    let cid = orvexa.domain.CaseId.new(decode_non_zero_i64(r.vals[1])?)
+    let .Some(state_s) = r.vals[2].as_str() else { fail .DecodeFailed }
+    let state = decode_state(state_s)?
+    let assigned_agent: Option<orvexa.domain.AgentLabel> = if r.vals[3].is_null() {
+        .None
+    } else {
+        let .Some(as_s) = r.vals[3].as_str() else { fail .DecodeFailed }
+        .Some(decode_agent(as_s)?)
+    }
+    let .Some(retry_i) = r.vals[4].as_i64() else { fail .DecodeFailed }
+    let .Some(retry_count) = orvexa.domain.RetryCount.check(retry_i.to_u8()) else { fail .DecodeFailed }
+    orvexa.domain.CaseLifecycle {
+        case_id: cid,
+        tenant_id: tid,
+        state,
+        assigned_agent,
+        retry_count,
+    }
+}
+
+priv struct PgTxTrack {
+    priv active: Map<u64, orvexa.domain.TenantId>,
+}
+
+priv fn make_pg_tx_mutex() -> std.sync.Mutex<PgTxTrack> {
+    std.sync.Mutex.new(PgTxTrack { active: Map.new() })
+}
+
+/// PostgreSQL `Store` layer backed by `sql.Db` (`sql.pg.Open` / `sql.pg.Pooled`).
+pub layer Store.Pg: Store needs { sql.Db } {
+    let tx_track: std.sync.Mutex<PgTxTrack> = make_pg_tx_mutex()
+
+    fn dialect() -> sql.Dialect {
+        sql.Db.dialect()
+    }
+
+    fn tx_begin(scope: TenantScope, mode: sql.TxMode) -> u64 fails { StoreError } {
+        let tx_id = try {
+            sql.Db.begin(mode)?
+        } catch {
+            _err => fail .BackendFailed,
+        }
+        tx_track.with { mut tr =>
+            tr.active.insert(tx_id, scope.tenant_id())
+        }
+        tx_id
+    }
+
+    fn tx_commit(tx_id: u64, tenant_id: orvexa.domain.TenantId) fails { StoreError } {
+        let tracked = tx_track.with { mut tr => tr.active.remove(tx_id) }
+        let .Some(owner) = tracked else { fail .InvalidTransaction }
+        if owner != tenant_id { fail .TenantMismatch }
+        try {
+            sql.Db.commit(tx_id)?
+        } catch {
+            _err => fail .BackendFailed,
+        }
+    }
+
+    fn tx_rollback(tx_id: u64, tenant_id: orvexa.domain.TenantId) fails { StoreError } {
+        let tracked = tx_track.with { mut tr => tr.active.remove(tx_id) }
+        let .Some(owner) = tracked else { fail .InvalidTransaction }
+        if owner != tenant_id { fail .TenantMismatch }
+        try {
+            sql.Db.rollback(tx_id)?
+        } catch {
+            _err => fail .BackendFailed,
+        }
+    }
+
+    fn save_case_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        case_in: orvexa.domain.PatientCase,
+        lc: orvexa.domain.CaseLifecycle,
+        idempotency_key: Option<str>,
+        now_ns: orvexa.domain.EpochNs,
+    ) -> orvexa.domain.CaseLifecycle fails { StoreError } {
+        let q = scope.upsert_case(case_in, lc, idempotency_key, now_ns)?
+        let _ = run_scoped_exec(tx_id, scope, q)?
+        if lc.assessment is .Some(out) {
+            let aq = scope.upsert_assessment(out, now_ns)?
+            let _ = run_scoped_exec(tx_id, scope, aq)?
+        }
+        if lc.signature is .Some(sig) {
+            let sq = scope.insert_signature(lc.case_id, sig)?
+            let _ = run_scoped_exec(tx_id, scope, sq)?
+        }
+        lc.clone()
+    }
+
+    fn save_lifecycle_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        lc: orvexa.domain.CaseLifecycle,
+        now_ns: orvexa.domain.EpochNs,
+    ) -> orvexa.domain.CaseLifecycle fails { StoreError } {
+        let q = scope.update_lifecycle(lc, now_ns)?
+        let _ = run_scoped_exec(tx_id, scope, q)?
+        lc.clone()
+    }
+
+    fn load_case_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        case_id: orvexa.domain.CaseId,
+    ) -> Option<StoredCase> fails { StoreError } {
+        let q = scope.select_case_by_id(case_id)?
+        let rows = run_scoped_rows(tx_id, scope, q)?
+        if rows.items.is_empty() {
+            return .None
+        }
+        .Some(decode_stored_case_row(scope, rows.items[0])?)
+    }
+
+    fn load_by_idempotency_key_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        idempotency_key: str,
+    ) -> Option<StoredCase> fails { StoreError } {
+        let kq = scope.select_case_by_idempotency_key(idempotency_key)?
+        let krows = run_scoped_rows(tx_id, scope, kq)?
+        if krows.items.is_empty() || krows.items[0].vals.is_empty() {
+            return .None
+        }
+        let cid = orvexa.domain.CaseId.new(decode_non_zero_i64(krows.items[0].vals[0])?)
+        let q = scope.select_case_by_id(cid)?
+        let rows = run_scoped_rows(tx_id, scope, q)?
+        if rows.items.is_empty() {
+            return .None
+        }
+        .Some(decode_stored_case_row(scope, rows.items[0])?)
+    }
+
+    fn list_cases_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        limit: orvexa.domain.PageSize,
+    ) -> Vec<orvexa.domain.CaseLifecycle> fails { StoreError } {
+        let q = scope.select_cases_page(limit)?
+        let rows = run_scoped_rows(tx_id, scope, q)?
+        let out: Vec<orvexa.domain.CaseLifecycle> = Vec.with_capacity(rows.items.len())
+        for item in rows.items {
+            out.push(decode_list_row(scope, item)?)
+        }
+        out
+    }
+
+    fn exec_scoped_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        q: ScopedQuery,
+    ) -> i64 fails { StoreError } {
+        run_scoped_exec(tx_id, scope, q)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Offline In-Memory Store Layer
+// ---------------------------------------------------------------------------
+
+priv struct TxOverlay {
+    priv tenant_id: orvexa.domain.TenantId,
+    priv staged_cases: Map<(u64, u64), StoredCase>,
+    priv staged_idem: Map<(u64, str), u64>,
+    priv scoped_execs: u64 = 0u64,
+}
+
+priv struct MemoryStoreState {
+    priv next_tx_id: u64 = 1u64,
+    priv cases: Map<(u64, u64), StoredCase>,
+    priv idem_index: Map<(u64, str), u64>,
+    priv active_txs: Map<u64, TxOverlay>,
+    priv committed_scoped_execs: u64 = 0u64,
+}
+
+priv fn make_memory_store_mutex() -> std.sync.Mutex<MemoryStoreState> {
+    std.sync.Mutex.new(MemoryStoreState {
+        cases: Map.new(),
+        idem_index: Map.new(),
+        active_txs: Map.new(),
+    })
+}
+
+/// Test inspection service for `Store.Memory`.
+pub service StoreMemoryCtrl {
+    fn committed_count_for_tenant(scope: TenantScope) -> u64
+    fn active_tx_count() -> u64
+}
+
+/// Deterministic offline relational `Store` layer with transaction isolation & rollback.
+pub layer Store.Memory: Store, StoreMemoryCtrl {
+    let mem: std.sync.Mutex<MemoryStoreState> = make_memory_store_mutex()
+
+    fn dialect() -> sql.Dialect {
+        .Postgres
+    }
+
+    fn tx_begin(scope: TenantScope, _mode: sql.TxMode) -> u64 {
+        mem.with { mut st =>
+            let id = st.next_tx_id
+            st.next_tx_id += 1u64
+            st.active_txs.insert(id, TxOverlay {
+                tenant_id: scope.tenant_id(),
+                staged_cases: Map.new(),
+                staged_idem: Map.new(),
+            })
+            id
+        }
+    }
+
+    fn tx_commit(tx_id: u64, tenant_id: orvexa.domain.TenantId) fails { StoreError } {
+        mem.with { mut st =>
+            let .Some(overlay) = st.active_txs.remove(tx_id) else {
+                fail .InvalidTransaction
+            }
+            if overlay.tenant_id != tenant_id {
+                st.active_txs.insert(tx_id, move overlay)
+                fail .TenantMismatch
+            }
+            // Check idempotency conflicts against committed state
+            let ikeys = overlay.staged_idem.keys_view()
+            for k in ikeys {
+                if overlay.staged_idem.get_view(k) is .Some(staged_cid) {
+                    if st.idem_index.get_view(k) is .Some(existing_cid) {
+                        if existing_cid != staged_cid {
+                            fail .Conflict
+                        }
+                    }
+                }
+            }
+            overlay.staged_cases.for_each { k, v =>
+                st.cases.insert(k, v.clone())
+            }
+            overlay.staged_idem.for_each { k, v =>
+                st.idem_index.insert(k.clone(), v)
+            }
+            st.committed_scoped_execs += overlay.staged_cases.len()
+            st.committed_scoped_execs += overlay.scoped_execs
+        }
+    }
+
+    fn tx_rollback(tx_id: u64, tenant_id: orvexa.domain.TenantId) fails { StoreError } {
+        mem.with { mut st =>
+            let .Some(overlay) = st.active_txs.remove(tx_id) else {
+                fail .InvalidTransaction
+            }
+            if overlay.tenant_id != tenant_id {
+                st.active_txs.insert(tx_id, move overlay)
+                fail .TenantMismatch
+            }
+        }
+    }
+
+    fn save_case_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        case_in: orvexa.domain.PatientCase,
+        lc: orvexa.domain.CaseLifecycle,
+        idempotency_key: Option<str>,
+        now_ns: orvexa.domain.EpochNs,
+    ) -> orvexa.domain.CaseLifecycle fails { StoreError } {
+        if case_in.tenant_id != scope.tenant_id() || lc.tenant_id != scope.tenant_id() || case_in.case_id != lc.case_id {
+            fail .TenantMismatch
+        }
+        let tid_u64: u64 = scope.tenant_id().id()
+        let cid_u64: u64 = lc.case_id.id()
+        let key: (u64, u64) = (tid_u64, cid_u64)
+        mem.with { mut st =>
+            let .Some(ov_view) = st.active_txs.get_view(tx_id) else {
+                fail .InvalidTransaction
+            }
+            if ov_view.tenant_id != scope.tenant_id() {
+                fail .TenantMismatch
+            }
+            let created = match ov_view.staged_cases.get_view(key) {
+                .Some(s) => s.created_at_ns,
+                .None => match st.cases.get_view(key) {
+                    .Some(s) => s.created_at_ns,
+                    .None => now_ns,
+                },
+            }
+            let .Some(ov) = st.active_txs.remove(tx_id) else {
+                fail .InvalidTransaction
+            }
+            if idempotency_key is .Some(ik) {
+                let ikey: (u64, str) = (tid_u64, ik.clone())
+                if ov.staged_idem.get_view(ikey) is .Some(existing_cid) {
+                    if existing_cid != cid_u64 {
+                        st.active_txs.insert(tx_id, move ov)
+                        fail .Conflict
+                    }
+                } else if st.idem_index.get_view(ikey) is .Some(existing_cid) {
+                    if existing_cid != cid_u64 {
+                        st.active_txs.insert(tx_id, move ov)
+                        fail .Conflict
+                    }
+                }
+                ov.staged_idem.insert(ikey, cid_u64)
+            }
+            let stored = StoredCase {
+                patient_case: .Some(case_in.clone()),
+                lifecycle: lc.clone(),
+                idempotency_key: idempotency_key.clone(),
+                created_at_ns: created,
+                updated_at_ns: now_ns,
+            }
+            ov.staged_cases.insert(key, stored)
+            st.active_txs.insert(tx_id, move ov)
+            lc.clone()
+        }
+    }
+
+    fn save_lifecycle_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        lc: orvexa.domain.CaseLifecycle,
+        now_ns: orvexa.domain.EpochNs,
+    ) -> orvexa.domain.CaseLifecycle fails { StoreError } {
+        if lc.tenant_id != scope.tenant_id() {
+            fail .TenantMismatch
+        }
+        let tid_u64: u64 = scope.tenant_id().id()
+        let cid_u64: u64 = lc.case_id.id()
+        let key: (u64, u64) = (tid_u64, cid_u64)
+        mem.with { mut st =>
+            let .Some(ov) = st.active_txs.remove(tx_id) else {
+                fail .InvalidTransaction
+            }
+            if ov.tenant_id != scope.tenant_id() {
+                st.active_txs.insert(tx_id, move ov)
+                fail .TenantMismatch
+            }
+            let prev_opt: Option<StoredCase> = match ov.staged_cases.get_view(key) {
+                .Some(s) => .Some(s.to_owned()),
+                .None => st.cases.get_cloned(key),
+            }
+            let updated: StoredCase = match move prev_opt {
+                .Some(prev) => StoredCase {
+                    patient_case: prev.patient_case,
+                    lifecycle: lc.clone(),
+                    idempotency_key: prev.idempotency_key,
+                    created_at_ns: prev.created_at_ns,
+                    updated_at_ns: now_ns,
+                },
+                .None => StoredCase {
+                    patient_case: .None,
+                    lifecycle: lc.clone(),
+                    idempotency_key: .None,
+                    created_at_ns: now_ns,
+                    updated_at_ns: now_ns,
+                },
+            }
+            ov.staged_cases.insert(key, updated)
+            st.active_txs.insert(tx_id, move ov)
+            lc.clone()
+        }
+    }
+
+    fn load_case_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        case_id: orvexa.domain.CaseId,
+    ) -> Option<StoredCase> fails { StoreError } {
+        let tid_u64: u64 = scope.tenant_id().id()
+        let cid_u64: u64 = case_id.id()
+        let key: (u64, u64) = (tid_u64, cid_u64)
+        mem.with { mut st =>
+            let .Some(ov) = st.active_txs.get_view(tx_id) else {
+                fail .InvalidTransaction
+            }
+            if ov.tenant_id != scope.tenant_id() {
+                fail .TenantMismatch
+            }
+            if ov.staged_cases.get_view(key) is .Some(sc) {
+                return .Some(sc.to_owned())
+            }
+            st.cases.get_cloned(key)
+        }
+    }
+
+    fn load_by_idempotency_key_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        idempotency_key: str,
+    ) -> Option<StoredCase> fails { StoreError } {
+        let tid_u64: u64 = scope.tenant_id().id()
+        let ikey: (u64, str) = (tid_u64, idempotency_key.clone())
+        mem.with { mut st =>
+            let .Some(ov) = st.active_txs.get_view(tx_id) else {
+                fail .InvalidTransaction
+            }
+            if ov.tenant_id != scope.tenant_id() {
+                fail .TenantMismatch
+            }
+            let cid_opt: Option<u64> = match ov.staged_idem.get_view(ikey) {
+                .Some(cid) => .Some(cid),
+                .None => st.idem_index.get_cloned(ikey),
+            }
+            let .Some(cid_u64) = cid_opt else {
+                return .None
+            }
+            let ckey: (u64, u64) = (tid_u64, cid_u64)
+            if ov.staged_cases.get_view(ckey) is .Some(sc) {
+                return .Some(sc.to_owned())
+            }
+            st.cases.get_cloned(ckey)
+        }
+    }
+
+    fn list_cases_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        limit: orvexa.domain.PageSize,
+    ) -> Vec<orvexa.domain.CaseLifecycle> fails { StoreError } {
+        let tid_u64: u64 = scope.tenant_id().id()
+        let max_n: u64 = limit.to_u64()
+        mem.with { mut st =>
+            let .Some(ov) = st.active_txs.get_view(tx_id) else {
+                fail .InvalidTransaction
+            }
+            if ov.tenant_id != scope.tenant_id() {
+                fail .TenantMismatch
+            }
+            let merged: Map<u64, orvexa.domain.CaseLifecycle> = Map.new()
+            let ckeys = st.cases.keys_view()
+            for k in ckeys {
+                if k.0 == tid_u64 {
+                    if st.cases.get_view(k) is .Some(sc) {
+                        merged.insert(k.1, sc.lifecycle.clone())
+                    }
+                }
+            }
+            let okeys = ov.staged_cases.keys_view()
+            for k in okeys {
+                if k.0 == tid_u64 {
+                    if ov.staged_cases.get_view(k) is .Some(sc) {
+                        merged.insert(k.1, sc.lifecycle.clone())
+                    }
+                }
+            }
+            let out: Vec<orvexa.domain.CaseLifecycle> = []
+            let mkeys = merged.keys_view()
+            for cid in mkeys {
+                if out.len() >= max_n {
+                    break
+                }
+                if merged.get_view(cid) is .Some(lc) {
+                    out.push(lc.to_owned())
+                }
+            }
+            out
+        }
+    }
+
+    fn exec_scoped_tx(
+        tx_id: u64,
+        scope: TenantScope,
+        q: ScopedQuery,
+    ) -> i64 fails { StoreError } {
+        if q.tenant_id() != scope.tenant_id() {
+            fail .TenantMismatch
+        }
+        mem.with { mut st =>
+            let .Some(ov) = st.active_txs.remove(tx_id) else {
+                fail .InvalidTransaction
+            }
+            if ov.tenant_id != scope.tenant_id() {
+                st.active_txs.insert(tx_id, move ov)
+                fail .TenantMismatch
+            }
+            ov.scoped_execs += 1u64
+            st.active_txs.insert(tx_id, move ov)
+            1i64
+        }
+    }
+
+    fn committed_count_for_tenant(scope: TenantScope) -> u64 {
+        let tid_u64: u64 = scope.tenant_id().id()
+        mem.with { mut st =>
+            let count: u64 = 0u64
+            let keys = st.cases.keys_view()
+            for k in keys {
+                if k.0 == tid_u64 {
+                    count += 1u64
+                }
+            }
+            count
+        }
+    }
+
+    fn active_tx_count() -> u64 {
+        mem.with { mut st => st.active_txs.len() }
+    }
+}
+
+/// Bridges `orvexa.effects.Db` to `orvexa.store.Store` for unified pipeline execution.
+pub layer EffectsDb.FromStore: orvexa.effects.Db needs { Store, orvexa.effects.Clock } {
+    fn save_case_state(move lc: orvexa.domain.CaseLifecycle) -> orvexa.domain.CaseLifecycle fails { orvexa.effects.EffectError } {
+        let now_ns = orvexa.effects.Clock.now_ns()
+        let scope = TenantScope.from_auth(lc.tenant_id, now_ns)
+        let res = try {
+            let tx = begin_tx(scope, .Immediate)?
+            let saved = try {
+                tx.save_lifecycle(scope, lc, now_ns)?
+            } catch {
+                err => {
+                    DbTx.rollback_quiet(move tx)
+                    fail err
+                },
+            }
+            DbTx.commit(move tx)?
+            saved
+        } catch {
+            _err => fail .DbQueryFailed,
+        }
+        res
+    }
+
+    fn load_case_state(tenant_id: orvexa.domain.TenantId, case_id: orvexa.domain.CaseId) -> Option<orvexa.domain.CaseLifecycle> fails { orvexa.effects.EffectError } {
+        let now_ns = orvexa.effects.Clock.now_ns()
+        let scope = TenantScope.from_auth(tenant_id, now_ns)
+        let res = try {
+            load_case_once(scope, case_id)?
+        } catch {
+            _err => fail .DbQueryFailed,
+        }
+        match move res {
+            .Some(sc) => .Some(sc.lifecycle),
+            .None => .None,
+        }
+    }
+}

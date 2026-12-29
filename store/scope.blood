@@ -1,0 +1,374 @@
+namespace orvexa.store
+
+/// PHI-free storage errors.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StoreError {
+    TenantMismatch,
+    NotFound,
+    Conflict,
+    InvalidTransaction,
+    QueryBuildFailed,
+    DecodeFailed,
+    BackendFailed,
+    MigrationFailed,
+    DomainViolation { err: orvexa.domain.DomainError },
+}
+
+/// Authenticated tenant capability token with `priv` fields.
+///
+/// Outside `orvexa.store`, callers cannot construct or mutate `TenantScope` directly
+/// and must obtain it via `TenantScope.from_auth(...)` at the auth boundary.
+/// Every query builder and repository call requires `TenantScope`.
+@derive(Copy, Eq, Hash, Show)
+pub struct TenantScope {
+    priv tenant_id: orvexa.domain.TenantId,
+    priv issued_at: orvexa.domain.EpochNs,
+}
+
+/// Constructs an authenticated `TenantScope` for `tenant_id`.
+pub fn TenantScope.from_auth(
+    tenant_id: orvexa.domain.TenantId,
+    issued_at: orvexa.domain.EpochNs,
+) -> TenantScope {
+    TenantScope { tenant_id, issued_at }
+}
+
+/// Returns the authenticated `TenantId` bound to `scope`.
+pub fn TenantScope.tenant_id(scope: TenantScope) -> orvexa.domain.TenantId {
+    scope.tenant_id
+}
+
+/// Returns the authentication timestamp bound to `scope`.
+pub fn TenantScope.issued_at(scope: TenantScope) -> orvexa.domain.EpochNs {
+    scope.issued_at
+}
+
+/// Closed set of tenant-scoped Orvexa tables (every table carries `tenant_id`).
+@derive(Copy, Eq, Hash, Show)
+pub enum ScopedTable {
+    Tenants,
+    Cases,
+    CaseMedications,
+    Assessments,
+    Citations,
+    ClinicianSignatures,
+    AuditLog,
+}
+
+pub fn ScopedTable.table_name(t: ScopedTable) -> view str {
+    match t {
+        .Tenants => "tenants",
+        .Cases => "cases",
+        .CaseMedications => "case_medications",
+        .Assessments => "assessments",
+        .Citations => "citations",
+        .ClinicianSignatures => "clinician_signatures",
+        .AuditLog => "audit_log",
+    }
+}
+
+/// Proof-carrying tenant-scoped SQL query.
+///
+/// Because `tenant_id` and `query` are `priv`, external packages CANNOT fabricate an
+/// unscoped `ScopedQuery`; every instance is produced by a `TenantScope` builder that
+/// unconditionally binds `scope.tenant_id` in the SQL predicate or column list.
+@derive(Eq, Show)
+pub struct ScopedQuery {
+    priv tenant_id: orvexa.domain.TenantId,
+    priv query: sql.Query,
+}
+
+pub fn ScopedQuery.tenant_id(q: ScopedQuery) -> orvexa.domain.TenantId {
+    q.tenant_id
+}
+
+/// Renders `(sql, params)` for Postgres or diagnostics (PHI-free IDs/state only).
+pub fn ScopedQuery.render(q: ScopedQuery, dialect: sql.Dialect) -> (str, Vec<sql.Val>) fails { StoreError } {
+    try {
+        q.query.build(dialect)?
+    } catch {
+        _err => fail .QueryBuildFailed,
+    }
+}
+
+priv fn checked_u64_to_i64(v: u64) -> i64 fails { StoreError } {
+    if v > std.i64.MAX.to_u64() {
+        fail .QueryBuildFailed
+    }
+    v.to_i64()
+}
+
+pub fn assessment_state_code(s: orvexa.domain.AssessmentState) -> str {
+    match s {
+        .Intake => "Intake",
+        .Routed => "Routed",
+        .Assigned => "Assigned",
+        .Retrieving => "Retrieving",
+        .Synthesized => "Synthesized",
+        .InReview => "InReview",
+        .Rejected => "Rejected",
+        .Signed => "Signed",
+        .Released => "Released",
+        .Failed => "Failed",
+    }
+}
+
+pub fn agent_label_code(a: orvexa.domain.AgentLabel) -> str {
+    match a {
+        .InternalMedicineAgent => "InternalMedicineAgent",
+        .CardiologyAgent => "CardiologyAgent",
+        .NeurologyAgent => "NeurologyAgent",
+        .PaediatricsAgent => "PaediatricsAgent",
+        .EmergencyMedicineAgent => "EmergencyMedicineAgent",
+    }
+}
+
+pub fn specialty_code(s: orvexa.domain.Specialty) -> str {
+    match s {
+        .InternalMedicine => "InternalMedicine",
+        .Cardiology => "Cardiology",
+        .Neurology => "Neurology",
+        .Paediatrics => "Paediatrics",
+        .EmergencyMedicine => "EmergencyMedicine",
+    }
+}
+
+pub fn confidence_code(c: orvexa.domain.ConfidenceBand) -> str {
+    match c {
+        .High => "High",
+        .Moderate => "Moderate",
+        .Low => "Low",
+        .Insufficient => "Insufficient",
+    }
+}
+
+pub fn review_decision_code(d: orvexa.domain.ReviewDecision) -> str {
+    match d {
+        .Accepted => "Accepted",
+        .EditedAndAccepted => "EditedAndAccepted",
+        .Rejected => "Rejected",
+    }
+}
+
+/// Builds a tenant-scoped `SELECT` for a single `case_id` in `scope`.
+pub fn TenantScope.select_case_by_id(
+    scope: TenantScope,
+    case_id: orvexa.domain.CaseId,
+) -> ScopedQuery fails { StoreError } {
+    let tid_i64 = checked_u64_to_i64(scope.tenant_id.id())?
+    let cid_i64 = checked_u64_to_i64(case_id.id())?
+    let b = sql.begin(2u64, 192u64)
+    b.lit("SELECT tenant_id, case_id, patient_id, age_months, heart_rate, systolic_bp, diastolic_bp, spo2, resp_rate, temp_tenths_c, chief_complaint_enc, clinical_notes_enc, suspected_icd10, state, assigned_agent, retry_count, idempotency_key, created_at_ns, updated_at_ns FROM cases WHERE tenant_id = ")
+    b.val(tid_i64)
+    b.lit(" AND case_id = ")
+    b.val(cid_i64)
+    ScopedQuery { tenant_id: scope.tenant_id, query: b.finish() }
+}
+
+/// Builds a tenant-scoped `SELECT` listing cases up to `limit` within `scope`.
+pub fn TenantScope.select_cases_page(
+    scope: TenantScope,
+    limit: orvexa.domain.PageSize,
+) -> ScopedQuery fails { StoreError } {
+    let tid_i64 = checked_u64_to_i64(scope.tenant_id.id())?
+    let lim_i64 = limit.to_u64().to_i64()
+    let b = sql.begin(2u64, 128u64)
+    b.lit("SELECT tenant_id, case_id, state, assigned_agent, retry_count FROM cases WHERE tenant_id = ")
+    b.val(tid_i64)
+    b.lit(" ORDER BY case_id ASC LIMIT ")
+    b.val(lim_i64)
+    ScopedQuery { tenant_id: scope.tenant_id, query: b.finish() }
+}
+
+/// Builds a tenant-scoped `SELECT` by `(tenant_id, idempotency_key)`.
+pub fn TenantScope.select_case_by_idempotency_key(
+    scope: TenantScope,
+    idempotency_key: str,
+) -> ScopedQuery fails { StoreError } {
+    let tid_i64 = checked_u64_to_i64(scope.tenant_id.id())?
+    let b = sql.begin(2u64, 96u64)
+    b.lit("SELECT case_id FROM cases WHERE tenant_id = ")
+    b.val(tid_i64)
+    b.lit(" AND idempotency_key = ")
+    b.val(idempotency_key)
+    ScopedQuery { tenant_id: scope.tenant_id, query: b.finish() }
+}
+
+/// Builds a tenant-scoped upsert for a `PatientCase` + `CaseLifecycle`, verifying both match `scope`.
+pub fn TenantScope.upsert_case(
+    scope: TenantScope,
+    case_in: orvexa.domain.PatientCase,
+    lc: orvexa.domain.CaseLifecycle,
+    idempotency_key: Option<str>,
+    now_ns: orvexa.domain.EpochNs,
+) -> ScopedQuery fails { StoreError } {
+    if case_in.tenant_id != scope.tenant_id || lc.tenant_id != scope.tenant_id || case_in.case_id != lc.case_id {
+        fail .TenantMismatch
+    }
+    let tid_i64 = checked_u64_to_i64(scope.tenant_id.id())?
+    let cid_i64 = checked_u64_to_i64(case_in.case_id.id())?
+    let pid_i64 = checked_u64_to_i64(case_in.patient_id.id())?
+    let now_i64 = checked_u64_to_i64(now_ns)?
+    let cc_bytes: Vec<u8> = std.bytes.of_str(orvexa.domain.PhiText.expose_view(case_in.chief_complaint).to_owned())
+    let notes_bytes: Vec<u8> = std.bytes.of_str(orvexa.domain.PhiText.expose_view(case_in.clinical_notes).to_owned())
+    let icd_opt: Option<str> = match case_in.suspected_icd10 {
+        .Some(c) => .Some(c.as_str().to_owned()),
+        .None => .None,
+    }
+    let agent_opt: Option<str> = match lc.assigned_agent {
+        .Some(a) => .Some(agent_label_code(a)),
+        .None => .None,
+    }
+
+    let b = sql.begin(19u64, 384u64)
+    b.lit("INSERT INTO cases (tenant_id, case_id, patient_id, age_months, heart_rate, systolic_bp, diastolic_bp, spo2, resp_rate, temp_tenths_c, chief_complaint_enc, clinical_notes_enc, suspected_icd10, state, assigned_agent, retry_count, idempotency_key, created_at_ns, updated_at_ns) VALUES (")
+    b.val(tid_i64)
+    b.lit(", ")
+    b.val(cid_i64)
+    b.lit(", ")
+    b.val(pid_i64)
+    b.lit(", ")
+    b.val(case_in.age_months.to_u64().to_i64())
+    b.lit(", ")
+    b.val(case_in.vitals.heart_rate.to_u64().to_i64())
+    b.lit(", ")
+    b.val(case_in.vitals.systolic_bp.to_u64().to_i64())
+    b.lit(", ")
+    b.val(case_in.vitals.diastolic_bp.to_u64().to_i64())
+    b.lit(", ")
+    b.val(case_in.vitals.spo2.to_u64().to_i64())
+    b.lit(", ")
+    b.val(case_in.vitals.resp_rate.to_u64().to_i64())
+    b.lit(", ")
+    b.val(case_in.vitals.temp_tenths_c.to_u64().to_i64())
+    b.lit(", ")
+    b.val(cc_bytes)
+    b.lit(", ")
+    b.val(notes_bytes)
+    b.lit(", ")
+    b.val(icd_opt)
+    b.lit(", ")
+    b.val(assessment_state_code(lc.state))
+    b.lit(", ")
+    b.val(agent_opt)
+    b.lit(", ")
+    b.val(lc.retry_count.to_u64().to_i64())
+    b.lit(", ")
+    b.val(idempotency_key)
+    b.lit(", ")
+    b.val(now_i64)
+    b.lit(", ")
+    b.val(now_i64)
+    b.lit(") ON CONFLICT (tenant_id, case_id) DO UPDATE SET state = EXCLUDED.state, assigned_agent = EXCLUDED.assigned_agent, retry_count = EXCLUDED.retry_count, updated_at_ns = EXCLUDED.updated_at_ns WHERE cases.tenant_id = ")
+    b.val(tid_i64)
+    ScopedQuery { tenant_id: scope.tenant_id, query: b.finish() }
+}
+
+/// Builds a tenant-scoped `UPDATE` on `cases` lifecycle fields.
+pub fn TenantScope.update_lifecycle(
+    scope: TenantScope,
+    lc: orvexa.domain.CaseLifecycle,
+    now_ns: orvexa.domain.EpochNs,
+) -> ScopedQuery fails { StoreError } {
+    if lc.tenant_id != scope.tenant_id {
+        fail .TenantMismatch
+    }
+    let tid_i64 = checked_u64_to_i64(scope.tenant_id.id())?
+    let cid_i64 = checked_u64_to_i64(lc.case_id.id())?
+    let now_i64 = checked_u64_to_i64(now_ns)?
+    let agent_opt: Option<str> = match lc.assigned_agent {
+        .Some(a) => .Some(agent_label_code(a)),
+        .None => .None,
+    }
+    let b = sql.begin(6u64, 160u64)
+    b.lit("UPDATE cases SET state = ")
+    b.val(assessment_state_code(lc.state))
+    b.lit(", assigned_agent = ")
+    b.val(agent_opt)
+    b.lit(", retry_count = ")
+    b.val(lc.retry_count.to_u64().to_i64())
+    b.lit(", updated_at_ns = ")
+    b.val(now_i64)
+    b.lit(" WHERE tenant_id = ")
+    b.val(tid_i64)
+    b.lit(" AND case_id = ")
+    b.val(cid_i64)
+    ScopedQuery { tenant_id: scope.tenant_id, query: b.finish() }
+}
+
+/// Builds a tenant-scoped `INSERT` for an `AssessmentOutput`.
+pub fn TenantScope.upsert_assessment(
+    scope: TenantScope,
+    out: orvexa.domain.AssessmentOutput,
+    now_ns: orvexa.domain.EpochNs,
+) -> ScopedQuery fails { StoreError } {
+    if out.tenant_id != scope.tenant_id {
+        fail .TenantMismatch
+    }
+    let tid_i64 = checked_u64_to_i64(scope.tenant_id.id())?
+    let cid_i64 = checked_u64_to_i64(out.case_id.id())?
+    let now_i64 = checked_u64_to_i64(now_ns)?
+    let summary_bytes: Vec<u8> = std.bytes.of_str(orvexa.domain.PhiText.expose_view(out.summary).to_owned())
+
+    let b = sql.begin(9u64, 256u64)
+    b.lit("INSERT INTO assessments (tenant_id, case_id, specialty, agent_label, confidence, source_mask, summary_enc, for_clinician_review, created_at_ns) VALUES (")
+    b.val(tid_i64)
+    b.lit(", ")
+    b.val(cid_i64)
+    b.lit(", ")
+    b.val(specialty_code(out.specialty))
+    b.lit(", ")
+    b.val(agent_label_code(out.agent_label))
+    b.lit(", ")
+    b.val(confidence_code(out.confidence))
+    b.lit(", ")
+    b.val(out.source_mask.to_u64().to_i64())
+    b.lit(", ")
+    b.val(summary_bytes)
+    b.lit(", ")
+    b.val(out.for_clinician_review)
+    b.lit(", ")
+    b.val(now_i64)
+    b.lit(") ON CONFLICT (tenant_id, case_id) DO UPDATE SET specialty = EXCLUDED.specialty, agent_label = EXCLUDED.agent_label, confidence = EXCLUDED.confidence, source_mask = EXCLUDED.source_mask, summary_enc = EXCLUDED.summary_enc, for_clinician_review = EXCLUDED.for_clinician_review WHERE assessments.tenant_id = ")
+    b.val(tid_i64)
+    ScopedQuery { tenant_id: scope.tenant_id, query: b.finish() }
+}
+
+/// Builds a tenant-scoped `INSERT` for a clinician signature record.
+pub fn TenantScope.insert_signature(
+    scope: TenantScope,
+    case_id: orvexa.domain.CaseId,
+    sig: orvexa.domain.SignatureRecord,
+) -> ScopedQuery fails { StoreError } {
+    let tid_i64 = checked_u64_to_i64(scope.tenant_id.id())?
+    let sid_i64 = checked_u64_to_i64(sig.signature_id.id())?
+    let cid_i64 = checked_u64_to_i64(case_id.id())?
+    let clin_i64 = checked_u64_to_i64(sig.clinician_id.id())?
+    let ts_i64 = checked_u64_to_i64(sig.signed_at_ns)?
+    let b = sql.begin(6u64, 192u64)
+    b.lit("INSERT INTO clinician_signatures (tenant_id, signature_id, case_id, clinician_id, decision, signed_at_ns) VALUES (")
+    b.val(tid_i64)
+    b.lit(", ")
+    b.val(sid_i64)
+    b.lit(", ")
+    b.val(cid_i64)
+    b.lit(", ")
+    b.val(clin_i64)
+    b.lit(", ")
+    b.val(review_decision_code(sig.decision))
+    b.lit(", ")
+    b.val(ts_i64)
+    b.lit(")")
+    ScopedQuery { tenant_id: scope.tenant_id, query: b.finish() }
+}
+
+/// Stored case aggregate containing `PatientCase`, `CaseLifecycle`, and metadata.
+/// Contains PHI via `PatientCase` / `CaseLifecycle`, so intentionally does NOT derive `Show`.
+@derive(Eq)
+pub struct StoredCase {
+    pub patient_case: Option<orvexa.domain.PatientCase> = .None,
+    pub lifecycle: orvexa.domain.CaseLifecycle,
+    pub idempotency_key: Option<str> = .None,
+    pub created_at_ns: orvexa.domain.EpochNs,
+    pub updated_at_ns: orvexa.domain.EpochNs,
+}

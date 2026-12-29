@@ -22,3 +22,13 @@
   - `sql` + `sql.pg` + `pg` (with an in-memory fake `orvexa.effects.Db` layer for offline tests) replaces `sql.sqlite`/`bsqlite`.
   - `orvexa.web` uses `ui` + `ui.tokens` + `abi` until `ui.web` is available in the cache.
 - **Reversibility**: Adding any of the four back later is a manifest-only `Dep` + `blood pkg lock` addition once cache/network access is present.
+
+## D-004: Type-Level Tenant Isolation (`TenantScope`, `ScopedQuery`, and `linear struct DbTx`)
+- **Decision**: Enforce multi-tenant isolation at the Blood type and package-visibility boundary inside `orvexa.store`, backed by Postgres composite keys `(tenant_id, ...)` in `store/migrations/001_initial.sql` and a deterministic offline `Store.Memory` layer.
+- **How cross-tenant / unscoped queries fail at compile time or the type boundary**:
+  1. **Sealed `TenantScope` and `ScopedQuery` (`priv` fields)**: Both `TenantScope` (`priv tenant_id`, `priv issued_at`) and `ScopedQuery` (`priv tenant_id`, `priv query`) have private fields. Attempting to fabricate a `TenantScope` or unscoped `ScopedQuery` outside `orvexa.store` is rejected by `blood check` with `[check] rejected privacy_violation: priv struct literal is sealed to its own package and namespace`.
+  2. **Package boundary (`undeclared_dep`)**: Downstream packages (`orvexa.pipeline`, `orvexa.api`, etc.) do not depend on `sql` directly; attempting to invoke `sql.frag(...)` directly is rejected with `[check] rejected undeclared_dep`.
+  3. **Mandatory `TenantScope` parameter**: Every `Store` and `DbTx` query builder/repository function requires `scope: TenantScope` as its first argument; calling `orvexa.store.load_case_once(cid)` without `TenantScope` is rejected with `[check] rejected argument_arity_mismatch: expected 2 arguments, got 1`. Passing a `CaseId` in place of `TenantScope` is rejected as `type_mismatch`.
+  4. **Runtime proof cross-check**: When a domain aggregate (`PatientCase`, `CaseLifecycle`, `AssessmentOutput`) or `DbTx` carries its own `tenant_id`, every `TenantScope.*` builder and `DbTx.*` method verifies `aggregate.tenant_id == scope.tenant_id() == tx.tenant_id()`, failing `StoreError.TenantMismatch` on any mismatch.
+- **Linear transactions**: `DbTx` is a `linear struct` bound to `scope.tenant_id()`. Omitting `DbTx.commit(move tx)` or `DbTx.rollback(move tx)` on any branch (including `?` early returns) fails compilation with `[access] rejected linear_not_consumed`.
+- **PHI at-rest columns**: `cases.chief_complaint_enc`, `cases.clinical_notes_enc`, and `assessments.summary_enc` use Postgres `BYTEA` (`sql.Val.Bytes`). Production deployments must pair this with envelope/KMS encryption before persistence because pre-alpha `std.crypto` is unaudited.

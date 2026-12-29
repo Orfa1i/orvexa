@@ -1,0 +1,358 @@
+namespace orvexa.store
+
+priv fn make_store_test_case(
+    tid: orvexa.domain.TenantId,
+    cid: orvexa.domain.CaseId,
+    note_tag: str,
+) -> orvexa.domain.PatientCase {
+    let vitals = orvexa.domain.Vitals {
+        heart_rate: orvexa.domain.HeartRateBpm(84),
+        systolic_bp: orvexa.domain.SystolicMmHg(128),
+        diastolic_bp: orvexa.domain.DiastolicMmHg(78),
+        spo2: orvexa.domain.SpO2Pct(99),
+        resp_rate: orvexa.domain.RespRateBpm(16),
+        temp_tenths_c: orvexa.domain.TempTenthsC(369),
+    }
+    let complaint = orvexa.domain.PhiText.from_redacted(std.Redacted.new("CANARY_PHI_COMPLAINT_$note_tag"))
+        .unwrap_or(orvexa.domain.PhiText.from_redacted(std.Redacted.new("fallback")).unwrap_or(
+            orvexa.domain.PhiText.from_redacted(std.Redacted.new("x")).unwrap_or(
+                // unreachable for non-empty literals
+                make_fallback_phi()
+            )
+        ))
+    let notes = orvexa.domain.PhiText.from_redacted(std.Redacted.new("CANARY_PHI_NOTES_$note_tag"))
+        .unwrap_or(make_fallback_phi())
+    orvexa.domain.PatientCase {
+        case_id: cid,
+        tenant_id: tid,
+        patient_id: orvexa.domain.PatientOpaqueId.new(orvexa.domain.NonZeroId(9001)),
+        age_months: orvexa.domain.AgeMonths(480),
+        vitals,
+        chief_complaint: complaint,
+        clinical_notes: notes,
+    }
+}
+
+priv fn make_fallback_phi() -> orvexa.domain.PhiText {
+    let .Some(p) = orvexa.domain.PhiText.from_redacted(std.Redacted.new("stub")) else {
+        return make_fallback_phi()
+    }
+    p
+}
+
+priv fn check_cross_tenant_mismatch(
+    scope_b: TenantScope,
+    case_a: orvexa.domain.PatientCase,
+    lc_a: orvexa.domain.CaseLifecycle,
+    now_ns: orvexa.domain.EpochNs,
+) -> bool needs { Store } fails { StoreError } {
+    try {
+        let _ = save_case_once(scope_b, case_a, lc_a, .None, now_ns)?
+        false
+    } catch {
+        StoreError.TenantMismatch => true,
+        other => fail other,
+    }
+}
+
+test "Gate 4 property: cross-tenant isolation across generated (TenantA, TenantB) pairs" {
+    verify.property(seed: 404u64, trials: 120u64) { mut t =>
+        let ta_raw: u64 = t.uint_span(1u64, 500u64)
+        let delta: u64 = t.uint_span(1u64, 500u64)
+        let tb_raw: u64 = ta_raw + delta
+        let cid_raw: u64 = t.uint_span(1u64, 10_000u64)
+
+        let ta = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(ta_raw))
+        let tb = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(tb_raw))
+        let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(cid_raw))
+        let now_ns = orvexa.domain.EpochNs(1_700_000_000_000_000_100)
+
+        let scope_a = TenantScope.from_auth(ta, now_ns)
+        let scope_b = TenantScope.from_auth(tb, now_ns)
+
+        let case_a = make_store_test_case(ta, cid, "TENANT_A_$ta_raw")
+        let lc_a = orvexa.domain.CaseLifecycle.new(cid, ta)
+        let idem_key = "idem-shared-$cid_raw"
+
+        let ok = provide { Store.Memory } {
+            let _saved = save_case_once(scope_a, case_a, lc_a, .Some(idem_key.clone()), now_ns)?
+
+            // Tenant B sees zero records for Tenant A's case_id or identical idempotency key
+            let b_by_id = load_case_once(scope_b, cid)?
+            let b_list = list_cases_once(scope_b, orvexa.domain.PageSize(50))?
+
+            let tx_b = begin_tx(scope_b, .ReadOnly)?
+            let b_by_idem = try {
+                tx_b.load_by_idempotency_key(scope_b, idem_key)?
+            } catch {
+                err => {
+                    DbTx.rollback_quiet(move tx_b)
+                    fail err
+                },
+            }
+            // Cross-tenant query inside Tenant B tx using Tenant A scope must fail TenantMismatch
+            let tx_mismatch = try {
+                let _ = tx_b.load_case(scope_a, cid)?
+                false
+            } catch {
+                StoreError.TenantMismatch => true,
+                other => {
+                    DbTx.rollback_quiet(move tx_b)
+                    fail other
+                },
+            }
+            DbTx.commit(move tx_b)?
+
+            // Saving Tenant A's aggregate under Tenant B's scope must fail TenantMismatch
+            let save_mismatch = check_cross_tenant_mismatch(scope_b, case_a, lc_a, now_ns)?
+
+            // Tenant A still reads its own record cleanly
+            let a_loaded = load_case_once(scope_a, cid)?
+
+            b_by_id.is_none()
+                && b_by_idem.is_none()
+                && b_list.is_empty()
+                && tx_mismatch
+                && save_mismatch
+                && a_loaded.is_some()
+                && StoreMemoryCtrl.committed_count_for_tenant(scope_a) == 1u64
+                && StoreMemoryCtrl.committed_count_for_tenant(scope_b) == 0u64
+                && StoreMemoryCtrl.active_tx_count() == 0u64
+        }
+        ok
+    }
+}
+
+test "linear DbTx enforces commit and rollback isolation" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(11))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(222))
+    let now_ns = orvexa.domain.EpochNs(1_700_000_000_000_000_200)
+    let scope = TenantScope.from_auth(tid, now_ns)
+
+    provide { Store.Memory } {
+        let pcase = make_store_test_case(tid, cid, "TX_TEST")
+        let lc = orvexa.domain.CaseLifecycle.new(cid, tid)
+
+        // Stage inside tx1 then rollback -> zero committed state
+        let tx1 = begin_tx(scope, .Immediate)?
+        let has_tx1 = try {
+            let _ = tx1.save_case(scope, pcase, lc, .Some("idem-rb"), now_ns)?
+            tx1.load_case(scope, cid)?.is_some()
+        } catch {
+            err => {
+                DbTx.rollback_quiet(move tx1)
+                fail err
+            },
+        }
+        assert has_tx1
+        DbTx.rollback(move tx1)?
+        assert StoreMemoryCtrl.active_tx_count() == 0u64
+        assert load_case_once(scope, cid)?.is_none()
+
+        // Stage inside tx2 then commit -> persisted and queryable by idempotency key
+        let tx2 = begin_tx(scope, .Immediate)?
+        try {
+            let _ = tx2.save_case(scope, pcase, lc, .Some("idem-ok"), now_ns)?
+        } catch {
+            err => {
+                DbTx.rollback_quiet(move tx2)
+                fail err
+            },
+        }
+        DbTx.commit(move tx2)?
+        assert StoreMemoryCtrl.active_tx_count() == 0u64
+
+        let tx3 = begin_tx(scope, .ReadOnly)?
+        let loaded = try {
+            tx3.load_by_idempotency_key(scope, "idem-ok")?
+        } catch {
+            err => {
+                DbTx.rollback_quiet(move tx3)
+                fail err
+            },
+        }
+        DbTx.commit(move tx3)?
+        assert loaded.is_some()
+    }
+}
+
+test "DDL schema and Postgres ScopedQuery bindings enforce tenant_id everywhere" {
+    // Every CREATE TABLE in 001_initial.sql must carry tenant_id BIGINT
+    assert MIGRATION_001_SQL.contains("CREATE TABLE IF NOT EXISTS tenants (\n    tenant_id BIGINT")
+    assert MIGRATION_001_SQL.contains("CREATE TABLE IF NOT EXISTS cases (\n    tenant_id BIGINT NOT NULL")
+    assert MIGRATION_001_SQL.contains("CREATE TABLE IF NOT EXISTS case_medications (\n    tenant_id BIGINT NOT NULL")
+    assert MIGRATION_001_SQL.contains("CREATE TABLE IF NOT EXISTS assessments (\n    tenant_id BIGINT NOT NULL")
+    assert MIGRATION_001_SQL.contains("CREATE TABLE IF NOT EXISTS citations (\n    tenant_id BIGINT NOT NULL")
+    assert MIGRATION_001_SQL.contains("CREATE TABLE IF NOT EXISTS clinician_signatures (\n    tenant_id BIGINT NOT NULL")
+    assert MIGRATION_001_SQL.contains("CREATE TABLE IF NOT EXISTS audit_log (\n    tenant_id BIGINT NOT NULL")
+
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(77))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(88))
+    let now_ns = orvexa.domain.EpochNs(1_700_000_000_000_000_300)
+    let scope = TenantScope.from_auth(tid, now_ns)
+
+    let q_sel = scope.select_case_by_id(cid)?
+    let (sql_sel, params_sel) = q_sel.render(.Postgres)?
+    assert sql_sel.contains("WHERE tenant_id = $1 AND case_id = $2")
+    assert params_sel.len() == 2u64
+    assert params_sel[0] == sql.Val.Int(77i64)
+    assert params_sel[1] == sql.Val.Int(88i64)
+
+    let q_page = scope.select_cases_page(orvexa.domain.PageSize(25))?
+    let (sql_page, params_page) = q_page.render(.Postgres)?
+    assert sql_page.contains("WHERE tenant_id = $1 ORDER BY case_id ASC LIMIT $2")
+    assert params_page.len() == 2u64
+    assert params_page[0] == sql.Val.Int(77i64)
+    assert params_page[1] == sql.Val.Int(25i64)
+
+    // Verify StoreError serialization never leaks PHI
+    let err_txt = "${StoreError.TenantMismatch}"
+    assert !err_txt.contains("CANARY_PHI")
+}
+
+// Offline mock sql.Db proving Store.Pg executes real Postgres SQL + linear transactions cleanly
+priv struct MockPgState {
+    priv next_tx: u64 = 1u64,
+    priv commits: u64 = 0u64,
+    priv rollbacks: u64 = 0u64,
+    priv executed_sql: Vec<str>,
+    priv next_rows: Option<sql.Rows> = .None,
+}
+
+priv fn make_mock_pg_mutex() -> std.sync.Mutex<MockPgState> {
+    std.sync.Mutex.new(MockPgState { executed_sql: [] })
+}
+
+priv service MockPgCtrl {
+    fn set_next_rows(move rows: sql.Rows)
+    fn snapshot_sql() -> Vec<str>
+    fn commits() -> u64
+    fn rollbacks() -> u64
+}
+
+priv layer MockPgSqlDb: sql.Db, MockPgCtrl {
+    let state: std.sync.Mutex<MockPgState> = make_mock_pg_mutex()
+
+    fn dialect() -> sql.Dialect { .Postgres }
+
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        state.with { mut st =>
+            st.executed_sql.push(s.clone())
+            match kind {
+                .Exec => sql.BatchOut.Exec { changes: 1i64 },
+                .Query | .Returning => {
+                    let rows = match std.mem.take(mut st.next_rows) {
+                        .Some(r) => move r,
+                        .None => sql.Rows { columns: [], items: [] },
+                    }
+                    sql.BatchOut.Rows { rows }
+                },
+            }
+        }
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        state.with { mut st => st.executed_sql.push(s.clone()) }
+    }
+
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        state.with { mut st =>
+            let id = st.next_tx
+            st.next_tx += 1u64
+            id
+        }
+    }
+
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        state.with { mut st => st.commits += 1u64 }
+    }
+
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        state.with { mut st => st.rollbacks += 1u64 }
+    }
+
+    fn set_next_rows(move rows: sql.Rows) {
+        state.with { mut st => st.next_rows = .Some(rows) }
+    }
+
+    fn snapshot_sql() -> Vec<str> {
+        state.with { mut st => st.executed_sql.clone() }
+    }
+
+    fn commits() -> u64 {
+        state.with { mut st => st.commits }
+    }
+
+    fn rollbacks() -> u64 {
+        state.with { mut st => st.rollbacks }
+    }
+}
+
+test "Store.Pg executes tenant-scoped Postgres queries over sql.Db offline" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(31))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(41))
+    let now_ns = orvexa.domain.EpochNs(1_700_000_000_000_000_400)
+    let scope = TenantScope.from_auth(tid, now_ns)
+    let pcase = make_store_test_case(tid, cid, "PG_MOCK")
+    let lc = orvexa.domain.CaseLifecycle.new(cid, tid)
+
+    provide { MockPgSqlDb, Store.Pg } {
+        assert store_dialect() == .Postgres
+
+        let tx = begin_tx(scope, .Immediate)?
+        try {
+            let _ = tx.save_case(scope, pcase, lc, .Some("pg-idem-1"), now_ns)?
+        } catch {
+            err => {
+                DbTx.rollback_quiet(move tx)
+                fail err
+            },
+        }
+        DbTx.commit(move tx)?
+
+        assert MockPgCtrl.commits() == 1u64
+        let sqls = MockPgCtrl.snapshot_sql()
+        assert sqls.len() == 1u64
+        assert sqls[0].contains("INSERT INTO cases (tenant_id,")
+        assert sqls[0].contains("WHERE cases.tenant_id = $")
+    }
+}
+
+test "EffectsDb.FromStore integrates orvexa.effects stub pipeline with Store.Memory" {
+    let tid = orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(55))
+    let cid = orvexa.domain.CaseId.new(orvexa.domain.NonZeroId(909))
+    let pcase = make_store_test_case(tid, cid, "EFFECTS_BRIDGE")
+
+    let env_map: Map<str, str> = Map.new()
+    env_map.insert("ORVEXA_MODEL_URL", "http://127.0.0.1:9000/v1/assess")
+
+    let http_routes: Map<str, orvexa.effects.HttpResponseSpec> = Map.new()
+    http_routes.insert(
+        "http://127.0.0.1:9000/v1/assess",
+        orvexa.effects.HttpResponseSpec { status: 200u16, body: "{\"ok\":true}" },
+    )
+
+    let sig = orvexa.domain.SignatureRecord {
+        signature_id: orvexa.domain.SignatureId.new(orvexa.domain.NonZeroId(801)),
+        clinician_id: orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(88)),
+        signed_at_ns: orvexa.domain.EpochNs(1_700_000_000_000_000_999),
+        decision: .Accepted,
+    }
+
+    provide {
+        orvexa.effects.Clock.Fixed(orvexa.domain.EpochNs(1_700_000_000_000_000_500)),
+        orvexa.effects.Rand.Fake(1u64),
+        orvexa.effects.Env.Fake(move env_map),
+        orvexa.effects.Log.Fake,
+        orvexa.effects.HttpCall.Fake(move http_routes),
+        Store.Memory,
+        EffectsDb.FromStore,
+        orvexa.effects.AuditSink.Fake,
+    } {
+        let released = orvexa.effects.run_stub_case_pipeline(pcase, sig)?
+        assert released.state == .Released
+        let scope = TenantScope.from_auth(tid, orvexa.domain.EpochNs(1))
+        assert StoreMemoryCtrl.committed_count_for_tenant(scope) == 1u64
+        assert StoreMemoryCtrl.active_tx_count() == 0u64
+    }
+}

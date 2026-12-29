@@ -1,1 +1,7 @@
 namespace orvexa.store
+
+/// Convenience facade verifying that `Store.Memory` and `Store.Pg` share the same
+/// tenant-scoped repository contract.
+pub fn store_dialect() -> sql.Dialect needs { Store } {
+    Store.dialect()
+}
