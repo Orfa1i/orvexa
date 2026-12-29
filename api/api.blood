@@ -36,7 +36,17 @@ pub fn auth_config_from_env() -> ApiAuthConfig needs { orvexa.effects.Env } {
         if !tok.is_empty() {
             let tid_u64: u64 = (try std.num.parse_u64(tid_str.trim())).ok() ?? 0u64
             if orvexa.domain.NonZeroId.check(tid_u64) is .Some(nz) {
-                cfg = cfg.with_token(tok.to_owned(), orvexa.domain.TenantId.new(nz), true)
+                // P-1: an env token is ServiceIntake unless explicitly configured as a clinician
+                // signer bound to ORVEXA_CLINICIAN_ID. Safe default: it can never sign.
+                let role_s: str = orvexa.effects.Env.get_or_default("ORVEXA_TOKEN_ROLE", "service_intake")
+                let clin_s: str = orvexa.effects.Env.get_or_default("ORVEXA_CLINICIAN_ID", "0")
+                let clin_u64: u64 = (try std.num.parse_u64(clin_s.trim())).ok() ?? 0u64
+                let clin_nz: Option<orvexa.domain.NonZeroId> = orvexa.domain.NonZeroId.check(clin_u64)
+                if role_s.trim() == "clinician_signer" && clin_nz is .Some(cnz) {
+                    cfg = cfg.with_signer_token(tok.to_owned(), orvexa.domain.TenantId.new(nz), orvexa.domain.ClinicianId.new(cnz), true)
+                } else {
+                    cfg = cfg.with_token(tok.to_owned(), orvexa.domain.TenantId.new(nz), true)
+                }
             }
         }
     }

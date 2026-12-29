@@ -424,7 +424,7 @@ test "P-7 store rejects stale versions and the second of two concurrent writers"
                 fail e
             },
         }
-        let staged1 = match (try tx1.save_lifecycle(scope, routed.clone(), now_ns)) {
+        let staged1 = match (try tx1.save_lifecycle(scope, routed, now_ns)) {
             .Ok(v) => v,
             .Err(e) => {
                 DbTx.rollback_quiet(move tx1)

@@ -3,6 +3,19 @@
 **Date:** 2026-12-29 · **Baseline:** commit `7b10abb` (Gate 10) · **Toolchain:** `blood 0.0.26 (#2be6ca2d)`
 **Binding inputs:** `PROXY.md`, `THREAT_MODEL.md`, and the code as it exists at `7b10abb`.
 
+## Implementation status (updated 2026-12-29)
+
+| Patch | Status | Commit | Proof |
+|---|---|---|---|
+| P-7 version CAS | **Implemented** (Memory + Pg SQL) | `7d696a2` | `store` test "P-7 … second of two concurrent writers"; API `409 stale_version` |
+| P-2 signed-record immutability | **Implemented** (store guard + migration 002 triggers) | `7d696a2` | `store` test "P-2 … except Signed -> Released" |
+| P-3 audit-before-commit, no swallowed audit errors | **Implemented** | `7d696a2` | `pipeline` test "P-3 audit append failure rolls back…" |
+| P-1 server-derived clinician identity | **Implemented, token-bound form** | see HANDOFF | `api` tests (service token → 403, signature names the token's clinician); live curl check |
+
+P-1 as shipped binds each bearer token to a role and, for signers, to one `ClinicianId`. The body carries only `action`, `expected_version` and an optional amendment, and the server mints the `SignatureId`. The sidecar/OIDC edge-header path and the step-up `auth_time` check (§A.3 items 2–4 and 7) are **not yet implemented**. Until they are, a signer token is a long-lived per-clinician credential. Treat it as such, and keep it out of shared systems.
+
+The Postgres paths for P-7 and P-2 type-check, but they have not been run against a live database. A pre-existing gap was also found: `Store.Pg` row decoding never loads `assessment` or `signature`, so a Pg-backed release cannot work until that is fixed.
+
 ## 0. How to read this document
 
 Every claim is tagged with one of these:

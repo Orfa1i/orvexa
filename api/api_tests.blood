@@ -98,8 +98,9 @@ priv layer TestStdLog: std.Log, TestStdLogCtrl {
 
 priv fn test_auth_cfg() -> ApiAuthConfig {
     ApiAuthConfig.empty()
-        .with_token("tok_t10_active", orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(10)), true)
-        .with_token("tok_t20_active", orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(20)), true)
+        .with_signer_token("tok_t10_active", orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(10)), orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(77)), true)
+        .with_signer_token("tok_t20_active", orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(20)), orvexa.domain.ClinicianId.new(orvexa.domain.NonZeroId(2001)), true)
+        .with_token("tok_t10_intake", orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(10)), true)
         .with_token("tok_t30_suspended", orvexa.domain.TenantId.new(orvexa.domain.NonZeroId(30)), false)
 }
 
@@ -342,7 +343,7 @@ test "Gate 8 tenant auth rejection (401/403) and cross-tenant isolation" {
         assert http.call_req(
             http.TestReq.post("/v1/cases/$cid/review")
                 .bearer("tok_t20_active")
-                .body_json("{\"action\":\"accept\",\"clinician_id\":1,\"signature_id\":1}"),
+                .body_json("{\"action\":\"accept\",\"expected_version\":1}"),
         ).status == 404u16
         assert http.call_req(http.TestReq.post("/v1/cases/$cid/release").bearer("tok_t20_active")).status == 404u16
     }
@@ -547,7 +548,7 @@ test "Gate 8 full intake -> process -> review -> release lifecycle, airlock enfo
         let r_rej = http.call_req(
             http.TestReq.post("/v1/cases/$cid/review")
                 .bearer("tok_t10_active")
-                .body_json("{\"action\":\"reject\",\"clinician_id\":77,\"signature_id\":901}"),
+                .body_json("{\"action\":\"reject\",\"expected_version\":${d_get.version}}"),
         )
         assert r_rej.status == 200u16
         let d_rej = r_rej.json<CaseDetailResponse>()?
@@ -565,29 +566,46 @@ test "Gate 8 full intake -> process -> review -> release lifecycle, airlock enfo
         assert http.call_req(
             http.TestReq.post("/v1/cases/$cid/review")
                 .bearer("tok_t10_active")
-                .body_json("{\"action\":\"accept\",\"clinician_id\":0,\"signature_id\":902}"),
+                .body_json("{\"action\":\"accept\",\"expected_version\":999999}"),
+        ).status == 409u16
+        assert http.call_req(
+            http.TestReq.post("/v1/cases/$cid/review")
+                .bearer("tok_t10_active")
+                .body_json("{\"action\":\"amend_and_sign\",\"expected_version\":${d_proc2.version}}"),
         ).status == 422u16
         assert http.call_req(
             http.TestReq.post("/v1/cases/$cid/review")
                 .bearer("tok_t10_active")
-                .body_json("{\"action\":\"amend_and_sign\",\"clinician_id\":77,\"signature_id\":902}"),
+                .body_json("{\"action\":\"bypass\",\"expected_version\":${d_proc2.version}}"),
         ).status == 422u16
-        assert http.call_req(
+
+        // P-1: a ServiceIntake token of the SAME tenant can read but can never sign or release,
+        // even with a correct expected_version and a forged clinician_id in the body.
+        let r_svc_sign = http.call_req(
             http.TestReq.post("/v1/cases/$cid/review")
-                .bearer("tok_t10_active")
-                .body_json("{\"action\":\"bypass\",\"clinician_id\":77,\"signature_id\":902}"),
-        ).status == 422u16
+                .bearer("tok_t10_intake")
+                .body_json("{\"action\":\"accept\",\"expected_version\":${d_proc2.version},\"clinician_id\":77}"),
+        )
+        assert r_svc_sign.status == 403u16
+        assert decode_err_env(r_svc_sign).code == "signer_role_required"
+        let r_svc_rel = http.call_req(http.TestReq.post("/v1/cases/$cid/release").bearer("tok_t10_intake"))
+        assert r_svc_rel.status == 403u16
+        assert http.call_req(http.TestReq.get("/v1/cases/$cid").bearer("tok_t10_intake")).status == 200u16
 
         // 4. Clinician amend_and_sign -> Signed
         let r_sign = http.call_req(
             http.TestReq.post("/v1/cases/$cid/review")
                 .bearer("tok_t10_active")
-                .body_json("{\"action\":\"amend_and_sign\",\"clinician_id\":77,\"signature_id\":902,\"edited_summary\":\"FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY | Clinician signed plan\"}"),
+                .body_json("{\"action\":\"amend_and_sign\",\"expected_version\":${d_proc2.version},\"edited_summary\":\"FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY | Clinician signed plan\"}"),
         )
         assert r_sign.status == 200u16
         let d_sign = r_sign.json<CaseDetailResponse>()?
         assert d_sign.state == .Signed
         assert d_sign.signature is .Some(sig) && sig.decision == .EditedAndAccepted
+        // P-1: the signature names the clinician bound to the bearer token, never a body field.
+        assert d_sign.signature is .Some(sig2) && sig2.clinician_id == 77u64 && sig2.signature_id != 0u64
+        // P-7: version advanced past the reviewed snapshot; replaying the old version is stale.
+        assert d_sign.version > d_proc2.version
 
         // 5. Release -> Released
         let r_rel = http.call_req(
@@ -603,7 +621,7 @@ test "Gate 8 full intake -> process -> review -> release lifecycle, airlock enfo
         assert http.call_req(
             http.TestReq.post("/v1/cases/$cid/review")
                 .bearer("tok_t10_active")
-                .body_json("{\"action\":\"accept\",\"clinician_id\":77,\"signature_id\":903}"),
+                .body_json("{\"action\":\"accept\",\"expected_version\":${d_rel.version}}"),
         ).status == 409u16
     }
 
@@ -733,6 +751,7 @@ test "Gate 8 PHI grep-assertion: ZERO CANARY_ substrings in any HTTP error body 
             http.TestReq.post("/v1/cases/$cid/process").bearer("tok_t10_active"),
         )
         assert proc_ok.status == 200u16
+        let proc_ok_v: u64 = proc_ok.json<CaseDetailResponse>()?.version
 
         let e7 = http.call_req(
             http.TestReq.post("/v1/cases/$cid/release").bearer("tok_t10_active"),
@@ -743,7 +762,7 @@ test "Gate 8 PHI grep-assertion: ZERO CANARY_ substrings in any HTTP error body 
         let e8 = http.call_req(
             http.TestReq.post("/v1/cases/$cid/review")
                 .bearer("tok_t10_active")
-                .body_json("{\"action\":\"invalid_act\",\"clinician_id\":77,\"signature_id\":1,\"edited_summary\":\"$canary_amend\"}"),
+                .body_json("{\"action\":\"invalid_act\",\"expected_version\":${proc_ok_v},\"edited_summary\":\"$canary_amend\"}"),
         )
         assert e8.status == 422u16
         error_bodies.push(e8.body_text()?)
@@ -771,7 +790,7 @@ test "Gate 8 PHI grep-assertion: ZERO CANARY_ substrings in any HTTP error body 
         assert http.call_req(
             http.TestReq.post("/v1/cases/$cid/review")
                 .bearer("tok_t10_active")
-                .body_json("{\"action\":\"amend_and_sign\",\"clinician_id\":77,\"signature_id\":55,\"edited_summary\":\"$canary_amend\"}"),
+                .body_json("{\"action\":\"amend_and_sign\",\"expected_version\":${proc_ok_v},\"edited_summary\":\"$canary_amend\"}"),
         ).status == 200u16
         assert http.call_req(
             http.TestReq.post("/v1/cases/$cid/release").bearer("tok_t10_active"),

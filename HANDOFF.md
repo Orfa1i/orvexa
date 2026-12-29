@@ -60,3 +60,26 @@ All 12 checks passed sequentially on a fresh temporary `--db` store:
 - **KMS / Envelope Encryption:** Add an external KMS/encryption wrapper around `cases.*_enc` / `assessments.summary_enc` `BYTEA` payloads before persistence (`std.crypto` in Blood `0.0.26` is unaudited).
 - **WASM / Live API wiring:** Wire `orvexa.web` / `orvexa.app` state refresh to live `orvexa.api` endpoints (currently initialized from `sample_workstation_state()` for standalone/offline review).
 - **Live OTLP Export:** Wire `OrvexaTracer` batch flushing into `otel.http` / `otel.grpc` to forward PHI-free spans from `dist/orvexa-api.exe` to a collector.
+
+---
+
+## 5. Session 2026-12-29 (b): Blueprint + safety patches P-1 / P-2 / P-3 / P-7
+
+**Done**
+- `DESIGN_BLUEPRINT.md` (`75af3bd`): full trust/UX/formal blueprint, red-teamed against the real code. It found 5 defects outside the `pkg/verify` proof boundary and indexes 18 patches (P-1…P-18).
+- `7d696a2`: P-7 version CAS (Memory + Pg SQL), P-2 store guard + migration 002 triggers, P-3 audit-before-commit with no swallowed audit errors.
+- Next commit: P-1. `TokenRole` + signer-bound tokens; review/release require `ClinicianSigner`; server-minted `SignatureId`; `CaseReviewRequest { action, expected_version, edited_summary? }`; `version` on case DTOs.
+
+**Verification (this session)**
+- `blood check` ok · `blood lint` 0 findings · `blood test --all-reaching` 51/51 · `blood test --release --all-reaching --skip-tag vm` 50/50.
+- Live `dist/orvexa-api.exe` (rebuilt, 2,442,240 B): a service token with a forged `clinician_id` → `403 signer_role_required` on review and release; reads → 200.
+- Load: `/v1/cases` at concurrency 32 → 9,930 req/s, p99 7.09 ms, about 6 MB of memory (unchanged).
+
+**Breaking API change:** review bodies no longer accept `clinician_id` / `signature_id` and must send `expected_version`. Env tokens default to `service_intake`. To sign, set `ORVEXA_TOKEN_ROLE=clinician_signer` and `ORVEXA_CLINICIAN_ID=<id>`.
+
+**Open / next**
+1. P-11 + P-17: `web/index.html` inline `<style>` is blocked by the production CSP. Move it to `style.css` and add a headless-Chrome CSP test.
+2. P-1 full form: OIDC sidecar + edge-header principal + step-up `auth_time`.
+3. `Store.Pg` decode never loads assessment/signature (pre-existing). Fix it and run P-2/P-7 against a live Postgres in Docker.
+4. P-4 idempotency on review/release; P-5 rate-limit keying; P-8 retrieval receipts.
+5. **Git:** `origin` = `Orfa1i/orvexa`, whose `main` has an unrelated 4-commit history. Nothing has been pushed. The user must decide: a new branch, or replacing `main`.

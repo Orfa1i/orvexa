@@ -97,6 +97,13 @@ The core lifecycle (`AssessmentState` and `CaseLifecycle.transition` in `domain/
 - **Single-Specialist Mutual Exclusion:** `verify/verify_tests.blood` replays all 185 model traces against `orvexa.pipeline.LeaseBook` and linear `AgentLease`, proving `active_leases <= 1` and double-acquisition fails `PipelineError.CaseAlreadyLeased`.
 - **Fail-First Mutation Gate:** All 4 `verify.breaks` mutants (`MutantUnsignedRelease`, `MutantDoubleAssign`, `MutantMutateAfterSign`, `MutantIllegalFailRecovery`) are caught (`verify.assert_all_break`).
 
+### 4.1a Persistence & Identity Enforcement (added 2026-12-29)
+The pure-function proof above does not cover persistence or identity. These are enforced separately:
+- **Signer identity (P-1):** `POST /v1/cases/{id}/review` and `/release` require a `ClinicianSigner` token (`TokenRole`). The `ClinicianId` comes from the token record, and the `SignatureId` is minted server-side. Request bodies cannot name a clinician. `ServiceIntake` tokens (the default for `ORVEXA_API_TOKEN` unless `ORVEXA_TOKEN_ROLE=clinician_signer` and `ORVEXA_CLINICIAN_ID` are set) receive `403 signer_role_required`.
+- **Optimistic concurrency (P-7):** `CaseLifecycle.version` plus store compare-and-set. Stale or concurrent writes fail `StoreError.StaleVersion` (`409 stale_version`). Review requests must echo `expected_version`.
+- **Immutability at the store and DB layer (P-2):** `guard_lifecycle_write` refuses any write to Signed/Released except `Signed -> Released` with an identical payload. Migration `002_version_immutability.sql` adds `BEFORE UPDATE` triggers.
+- **Audit atomicity (P-3):** each step stages its write, appends the audit record, then commits. A failed audit append rolls the write back. Failure-path audit errors surface as `AuditFailure` and are never swallowed.
+
 ### 4.2 Mandatory Output & UX Safeguards
 1. **Decision Support Only:** Every synthesized assessment carries `for_clinician_review: true` and `ReviewNotice.ForClinicianReviewDecisionSupportOnly` (`"FOR CLINICIAN REVIEW — DECISION SUPPORT ONLY"`), displayed prominently on `orvexa.ui_shared` (`Queue`, `Review`, `SignOff`) and API DTOs.
 2. **Mandatory Confidence Band Degradation:** Partial failure of external sources (`PubMed`, `openFDA`, `RxNorm`) omits the failed source bit from `SourceMask` and degrades `ConfidenceBand` via `ConfidenceBand.degrade_for_sources`; missing `ModelEndpoint` yields `ConfidenceBand.Insufficient`.

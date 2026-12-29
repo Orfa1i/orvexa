@@ -51,11 +51,25 @@ pub fn validate_loopback_bind(cfg: ApiBindConfig) -> http.ServeOptions fails { A
     }
 }
 
-/// Registered bearer-token binding to an authenticated `TenantId`.
+/// Authority granted to a bearer token (P-1).
+///
+/// Only `ClinicianSigner` tokens may sign, reject, or release, and only as the clinician the
+/// token is bound to. Machine/integration tokens are `ServiceIntake`: they can submit and read
+/// cases but can never satisfy the clinical airlock.
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenRole {
+    ServiceIntake,
+    ClinicianSigner,
+}
+
+/// Registered bearer-token binding to an authenticated `TenantId` and, for signer tokens,
+/// the authenticated `ClinicianId`. Clinician identity is never taken from a request body.
 @derive(Copy, Eq, Hash, Show)
 pub struct TenantTokenRecord {
     pub tenant_id: orvexa.domain.TenantId,
     pub active: bool = true,
+    pub role: TokenRole = .ServiceIntake,
+    pub clinician_id: Option<orvexa.domain.ClinicianId> = .None,
 }
 
 /// Multi-tenant authentication registry mapping bearer tokens to `TenantTokenRecord`.
@@ -77,6 +91,23 @@ pub fn ApiAuthConfig.with_token(
     active: bool = true,
 ) -> ApiAuthConfig {
     cfg.tokens.insert(token.clone(), TenantTokenRecord { tenant_id, active })
+    cfg
+}
+
+/// Registers an active `ClinicianSigner` token bound to `clinician_id` within `tenant_id` (P-1).
+pub fn ApiAuthConfig.with_signer_token(
+    move cfg: ApiAuthConfig,
+    token: str,
+    tenant_id: orvexa.domain.TenantId,
+    clinician_id: orvexa.domain.ClinicianId,
+    active: bool = true,
+) -> ApiAuthConfig {
+    cfg.tokens.insert(token.clone(), TenantTokenRecord {
+        tenant_id,
+        active,
+        role: .ClinicianSigner,
+        clinician_id: .Some(clinician_id),
+    })
     cfg
 }
 
@@ -142,8 +173,9 @@ pub struct CaseIntakeRequest {
 @derive(Eq, std.Json)
 pub struct CaseReviewRequest {
     pub action: str,
-    pub clinician_id: u64,
-    pub signature_id: u64,
+    /// `version` of the case the clinician reviewed (from `CaseDetailResponse`). A mismatch is
+    /// `409 stale_version`: the signature is never applied to content the clinician did not see (P-7).
+    pub expected_version: u64,
     pub edited_summary: Option<str> = .None,
 }
 
@@ -156,6 +188,7 @@ pub struct CaseSummaryDto {
     pub assigned_agent: Option<orvexa.domain.AgentLabel> = .None,
     pub assigned_agent_display: Option<str> = .None,
     pub retry_count: u8,
+    pub version: u64 = 0u64,
     pub review_notice: str,
 }
 
@@ -219,4 +252,6 @@ pub struct CaseDetailResponse {
     pub idempotent_replay: bool = false,
     pub assessment: Option<AssessmentDto> = .None,
     pub signature: Option<SignatureDto> = .None,
+    /// Optimistic-concurrency version; echo it as `expected_version` when reviewing.
+    pub version: u64 = 0u64,
 }

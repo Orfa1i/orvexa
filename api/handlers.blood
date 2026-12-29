@@ -494,6 +494,7 @@ priv fn lifecycle_to_detail_dto(
         assigned_agent: lc.assigned_agent,
         assigned_agent_display: agent_display_opt(lc.assigned_agent),
         retry_count: lc.retry_count,
+        version: lc.version,
         review_notice: canonical_review_notice(),
         idempotent_replay,
         assessment: assess_dto,
@@ -506,6 +507,8 @@ priv fn map_store_error(err: orvexa.store.StoreError) -> ApiHttpError {
         .TenantMismatch => api_err(403u16, "forbidden", "tenant authorization mismatch"),
         .NotFound => api_err(404u16, "case_not_found", "case not found"),
         .Conflict => api_err(409u16, "conflict", "resource conflict"),
+        .StaleVersion => api_err(409u16, "stale_version", "case changed since it was loaded; reload and review again"),
+        .ImmutableRecord => api_err(409u16, "immutable_record", "signed or released records cannot be modified"),
         .DomainViolation { err: derr } => map_domain_error(derr),
         _ => api_err(500u16, "store_error", "storage backend failure"),
     }
@@ -672,6 +675,7 @@ priv fn handle_list_cases(
                 assigned_agent: lc.assigned_agent,
                 assigned_agent_display: agent_display_opt(lc.assigned_agent),
                 retry_count: lc.retry_count,
+                version: lc.version,
                 review_notice: notice.clone(),
             })
         }
@@ -770,16 +774,44 @@ priv fn handle_process_case(
     (cid, lifecycle_to_detail_dto(env.lifecycle, pcase.patient_id, false))
 }
 
-priv fn parse_clinician_action(move body: CaseReviewRequest) -> orvexa.pipeline.ClinicianAction fails { ApiHttpError } {
-    let .Some(clin_nz) = orvexa.domain.NonZeroId.check(body.clinician_id) else {
-        fail api_err(422u16, "invalid_clinician_signature", "clinician_id must be a non-zero integer")
+/// Requires a `ClinicianSigner` bearer token and returns the clinician it is bound to (P-1).
+///
+/// The signing identity comes only from the authenticated token record. `ServiceIntake`
+/// tokens, suspended tokens, and signer tokens without a bound clinician are refused.
+priv fn require_signer(req: http.Request, auth: ApiAuthConfig) -> orvexa.domain.ClinicianId fails { ApiHttpError } {
+    let .Some(tok) = req.bearer() else {
+        fail api_err(401u16, "unauthorized", "missing or invalid bearer token")
     }
-    let .Some(sig_nz) = orvexa.domain.NonZeroId.check(body.signature_id) else {
-        fail api_err(422u16, "invalid_clinician_signature", "signature_id must be a non-zero integer")
+    let .Some(rec) = auth.tokens.get_view(tok) else {
+        fail api_err(401u16, "unauthorized", "invalid authorization token")
     }
-    let clin_id = orvexa.domain.ClinicianId.new(clin_nz)
-    let sig_id = orvexa.domain.SignatureId.new(sig_nz)
+    if !rec.active {
+        fail api_err(403u16, "forbidden", "tenant token is suspended")
+    }
+    if !(rec.role is .ClinicianSigner) {
+        fail api_err(403u16, "signer_role_required", "token is not authorized to sign, reject, or release")
+    }
+    let .Some(clin) = rec.clinician_id else {
+        fail api_err(403u16, "signer_role_required", "signer token is not bound to a clinician")
+    }
+    clin
+}
 
+/// Mints a server-side `SignatureId`; clients never choose signature identifiers (P-1).
+priv fn mint_signature_id() -> orvexa.domain.SignatureId needs { orvexa.effects.Rand } fails { ApiHttpError } {
+    let nz = try {
+        orvexa.effects.Rand.next_non_zero_id()?
+    } catch {
+        _err => fail api_err(500u16, "signature_mint_failed", "could not allocate signature id"),
+    }
+    orvexa.domain.SignatureId.new(nz)
+}
+
+priv fn parse_clinician_action(
+    move body: CaseReviewRequest,
+    clin_id: orvexa.domain.ClinicianId,
+    sig_id: orvexa.domain.SignatureId,
+) -> orvexa.pipeline.ClinicianAction fails { ApiHttpError } {
     if body.action == "accept" {
         return .Accept { signature_id: sig_id, clinician_id: clin_id }
     }
@@ -801,7 +833,9 @@ priv fn parse_clinician_action(move body: CaseReviewRequest) -> orvexa.pipeline.
 priv fn handle_review_case(
     req: http.Request,
     scope: orvexa.store.TenantScope,
+    clin_id: orvexa.domain.ClinicianId,
 ) -> (orvexa.domain.CaseId, CaseDetailResponse) needs {
+    orvexa.effects.Rand,
     orvexa.store.Store,
     orvexa.audit.AuditStore,
     orvexa.effects.Clock,
@@ -810,8 +844,13 @@ priv fn handle_review_case(
 } fails { ApiHttpError } {
     let cid = parse_case_id_param(req)?
     let rev_req = decode_json_body<CaseReviewRequest>(req)?
-    let action = parse_clinician_action(move rev_req)?
+    let expected_version: u64 = rev_req.expected_version
     let (sc, pcase) = load_stored_case_or_404(scope, cid)?
+    if sc.lifecycle.version != expected_version {
+        fail api_err(409u16, "stale_version", "case changed since it was loaded; reload and review again")
+    }
+    let sig_id = mint_signature_id()?
+    let action = parse_clinician_action(move rev_req, clin_id, sig_id)?
 
     let next_lc = try {
         orvexa.pipeline.apply_clinician_review(
@@ -950,13 +989,22 @@ priv fn dispatch_api_request(req: http.Request, state: ApiState) -> http.Respons
     }
 
     if rid == ROUTE_REVIEW_CASE {
-        return match (try handle_review_case(req, scope)) {
+        // P-1: only an authenticated clinician signer may sign or reject.
+        let clin_id = match (try require_signer(req, state.cfg.auth)) {
+            .Ok(c) => c,
+            .Err(err) => return json_error_response(req_id, method, err, .Some(tid), .None),
+        }
+        return match (try handle_review_case(req, scope, clin_id)) {
             .Ok((cid, dto)) => json_ok_response(200u16, req_id, method, dto, .Some(tid), .Some(cid)),
             .Err(err) => json_error_response(req_id, method, err, .Some(tid), .None),
         }
     }
 
     if rid == ROUTE_RELEASE_CASE {
+        // P-1: release is an airlock action as well.
+        if (try require_signer(req, state.cfg.auth)) is .Err(err) {
+            return json_error_response(req_id, method, err, .Some(tid), .None)
+        }
         return match (try handle_release_case(req, scope)) {
             .Ok((cid, dto)) => json_ok_response(200u16, req_id, method, dto, .Some(tid), .Some(cid)),
             .Err(err) => json_error_response(req_id, method, err, .Some(tid), .None),
